@@ -456,7 +456,11 @@ engine-removing-previous = { $count ->
 engine-warning = Upozornění: { $message }
 # { $error } is a system error message.
 engine-warning-record-originals = Upozornění: nepodařilo se zaznamenat originály, které je ještě třeba obnovit: { $error }
-engine-install-failed-rolling-back = Instalace se nezdařila; odstraňují se dosud zapsané soubory.
+engine-install-failed-rolling-back = Instalace se nezdařila; všechny soubory se vracejí do původního stavu.
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = Dřívější instalace tohoto modu nebyla dokončena; vracejí se soubory, které změnila.
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = Některé soubory se nepodařilo vrátit do původního stavu; zavřete hru a zkuste to znovu.
 # Summary shown when an install or update finishes.
 engine-installed = Nainstalováno: { $name } { $version }.
 # The user answered no to the release notes or development build question.

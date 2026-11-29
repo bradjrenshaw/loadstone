@@ -519,8 +519,8 @@ the link).
 ## 9. Install steps
 
 `install` (and `sourceInstall`, and action/uninstall step lists) is an ordered list
-of steps. The engine provides progress reporting, error surfacing, and rollback of
-tracked writes on failure.
+of steps. The engine provides progress reporting, error surfacing, and, when an
+install fails, puts back everything it changed (§10).
 
 Fields common to every step:
 
@@ -808,6 +808,36 @@ NUL bytes) is refused rather than corrupted.
 "userData": ["${userData}/mods/SayTheSpire2"]
 ```
 
+- **A failed install changes nothing.** An install that fails, at any step or
+  while saving its record, leaves the game's folders, the user-data folder, and
+  the manager's own records as they were before it started. This holds for a
+  fresh install, for an update of a recorded install (the previous version, its
+  kept originals, and its record come back), and for an install over a copy of
+  the mod placed without Loadstone (that copy comes back, file for file).
+  - Before the install overwrites or deletes anything — the previous version's
+    tracked files, `cleanupLegacy` paths, files a step replaces, edits, or
+    deletes, kept originals (§10.1), the install record — what is there is kept
+    in a per-install journal in the manager's state: a file being deleted is
+    moved there (copied when it can't be moved, such as to another drive), a
+    file being overwritten is copied there. Files and folders the install
+    creates are noted as it creates them, before anything is written to them,
+    so a write cut short is undone too.
+  - On failure, everything goes back, newest change first: files the install
+    created are removed, folders it created are removed once empty, empty
+    folders it removed are recreated, and every kept file and folder returns
+    with its content and read-only flag. A file already back as it was is
+    left alone.
+  - On success the journal is dropped.
+  - When something can't be put back (the game holds the file open), the error
+    says so and names the paths, and the journal keeps only what is left. The
+    next install or uninstall of that mod in that copy of the game finishes
+    putting them back before doing anything else, and the same happens when
+    Loadstone was closed partway through an install.
+  - The guarantee covers one package's install. Tool dependencies installed
+    first are installs of their own, and stay installed when the mod's install
+    then fails. A program a step starts can't be undone, which is why `run` is
+    meant for `launch` lists.
+
 - **`cleanupLegacy`** — paths placed by pre-manager installers (which the manager
   never tracked). Deleted on every install (so an install made before the
   manager honoured this list is cleaned on its next update) and on uninstall.
@@ -870,9 +900,10 @@ such files in **`preserve`**, and the engine keeps their originals:
   update, the newer file stays and the stale copy is dropped. An update then
   keeps the originals afresh, so a new version, or new install options, that no
   longer replaces a file leaves the stock one in place.
-- A failed install puts back what it replaced. When an original cannot be put
-  back (the game holds the file open), the operation stops with an error and the
-  record keeps the rest, so retrying finishes the job.
+- A failed install puts back what it replaced, along with everything else it
+  changed, kept copies included (§10). When an original cannot be put back on
+  uninstall (the game holds the file open), the operation stops with an error
+  and the record keeps the rest, so retrying finishes the job.
 - Preserved paths are not part of the package's tracked files.
 ---
 

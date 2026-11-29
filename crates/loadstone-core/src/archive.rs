@@ -8,6 +8,7 @@ use std::path::{Component, PathBuf};
 use anyhow::{bail, Context as _, Result};
 
 use crate::context::InstallContext;
+use crate::journal::Journal;
 use crate::types::Route;
 
 /// One file pulled out of an archive, format-agnostic.
@@ -141,7 +142,7 @@ fn sanitize(name: &str) -> Result<String> {
     Ok(normalized)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ExtractOutcome {
     /// Absolute paths of every file written.
     pub written: Vec<PathBuf>,
@@ -162,6 +163,23 @@ pub fn extract_routed(
     keep_existing: bool,
     strip_top_level: bool,
 ) -> Result<ExtractOutcome> {
+    let mut outcome = ExtractOutcome::default();
+    extract_into(ctx, data, routes, keep_existing, strip_top_level, &mut Journal::untracked(), &mut outcome)?;
+    Ok(outcome)
+}
+
+/// [`extract_routed`], keeping each file it replaces in `journal` first
+/// and filling `outcome` as it goes: when an entry fails, the files
+/// already written are in `outcome.written`.
+pub fn extract_into(
+    ctx: &InstallContext,
+    data: &[u8],
+    routes: &[Route],
+    keep_existing: bool,
+    strip_top_level: bool,
+    journal: &mut Journal,
+    outcome: &mut ExtractOutcome,
+) -> Result<()> {
     // Resolve route destinations once, dropping routes whose `when` misses.
     let mut resolved: Vec<(String, PathBuf)> = Vec::new();
     for route in routes {
@@ -211,7 +229,6 @@ pub fn extract_routed(
         bail!("{}", crate::t!("core-archive-no-payload"));
     }
 
-    let mut outcome = ExtractOutcome { written: Vec::new(), kept_existing: Vec::new() };
     for entry in &entries {
         let Some(name) = effective_name(&entry.name) else { continue };
         let dest = match route_entry(ctx, &resolved, &name) {
@@ -223,18 +240,16 @@ pub fn extract_routed(
             outcome.kept_existing.push(dest);
             continue;
         }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
+        journal.before_write(&dest)?;
         crate::track::make_writable(&dest)
             .with_context(|| format!("failed to make {} writable", dest.display()))?;
+        // Tracked before the write, so a write cut short is still undone.
+        outcome.written.push(dest.clone());
         std::fs::write(&dest, &entry.contents)
             .with_context(|| format!("failed to write {}", dest.display()))?;
         apply_mode(&dest, entry.mode)?;
-        outcome.written.push(dest);
     }
-    Ok(outcome)
+    Ok(())
 }
 
 #[cfg(test)]

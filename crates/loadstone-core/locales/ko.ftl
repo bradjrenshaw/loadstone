@@ -431,7 +431,11 @@ engine-removing-previous = 이전에 설치된 { $version } 버전을 제거하�
 engine-warning = 경고: { $message }
 # { $error } is a system error message.
 engine-warning-record-originals = 경고: 복원해야 할 원본 파일 목록을 기록할 수 없습니다: { $error }
-engine-install-failed-rolling-back = 설치에 실패했습니다. 지금까지 쓴 파일을 제거하는 중입니다.
+engine-install-failed-rolling-back = 설치에 실패했습니다. 모든 파일을 원래 상태로 되돌리는 중입니다.
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = 이 모드의 이전 설치가 완료되지 않았습니다. 변경된 파일을 되돌리는 중입니다.
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = 일부 파일을 원래 상태로 되돌리지 못했습니다. 게임을 닫고 다시 시도하세요.
 # Summary shown when an install or update finishes.
 engine-installed = { $name } { $version } 설치를 완료했습니다.
 # The user answered no to the release notes or development build question.

@@ -16,8 +16,9 @@
 //!    its copy is dropped (or, if adopted, the original goes back, since the
 //!    file in place was an earlier installer's). `settle` itself changes
 //!    nothing on disk; that cleanup waits for [`Settled::finish`], which the
-//!    engine calls only once the install's state is saved. Until then any
-//!    failure can still [`roll_back`] with every backup intact.
+//!    engine calls only once the install's state is saved. Until then a
+//!    failure is undone by the install's journal (`crate::journal`), which
+//!    also removes the backups this install made.
 //! 3. [`restore`] runs on update and uninstall. Where the package's version
 //!    is still in place (same hash) or the file is gone, the original comes
 //!    back. Where something else replaced it since (a game update), that
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::InstallContext;
 use crate::engine::EngineUi;
+use crate::journal::Journal;
 use crate::release::sha256_file;
 use crate::t;
 use crate::track::{make_writable, prune_empty_dirs};
@@ -158,6 +160,7 @@ pub fn back_up(
     ctx: &InstallContext,
     entries: &[PreserveEntry],
     backup_dir: &Path,
+    journal: &mut Journal,
     ui: &mut dyn EngineUi,
 ) -> Result<Vec<Pending>> {
     // Which entries apply, and the `as` paths they keep originals at: a
@@ -201,6 +204,7 @@ pub fn back_up(
             if adopted {
                 ui.log(&t!("engine-original-adopted", path = backup.display().to_string()));
             } else if !backup.is_file() {
+                journal.before_write(&backup)?;
                 copy_over(&path, &backup)?;
             }
             pending.push(Pending { path, backup, adopted, before_sha256 });
@@ -213,8 +217,8 @@ pub fn back_up(
 }
 
 /// Step 2, after the steps succeeded: decide each backup's fate without
-/// touching disk, so a failure here or before the state is saved still
-/// rolls back with every backup in place.
+/// touching disk, so a failure here or before the state is saved is still
+/// undone with every backup in place.
 pub fn settle(pending: &[Pending], written: &[PathBuf]) -> Result<Settled> {
     let mut originals = Vec::new();
     let mut untouched = Vec::new();
@@ -272,28 +276,14 @@ impl Settled {
     }
 }
 
-/// Failed install: put back every original whose file the steps already
-/// replaced, and drop the rest of the backups. Best effort.
-pub fn roll_back(pending: &[Pending], written: &[PathBuf], roots: &[PathBuf]) {
-    for p in pending {
-        // When in doubt (an unreadable file), treat it as replaced: the
-        // original goes back, or its backup is kept.
-        let replaced = was_replaced(p, written).unwrap_or(true);
-        if replaced && copy_over(&p.backup, &p.path).is_err() {
-            continue; // keep the backup rather than lose the original
-        }
-        if !p.adopted || replaced {
-            let _ = remove_backup(&p.backup);
-            prune_parent(&p.backup, roots);
-        }
-    }
-}
-
 /// Step 3, on update and uninstall: bring originals back. Returns the ones
 /// that could not be restored (their backups are kept) with the reasons.
+/// An update passes its journal, so a failure later in it brings back the
+/// package's files and these backups as they were.
 pub fn restore(
     originals: &[Original],
     roots: &[PathBuf],
+    journal: &mut Journal,
     ui: &mut dyn EngineUi,
 ) -> Vec<(Original, String)> {
     let mut failed = Vec::new();
@@ -317,17 +307,19 @@ pub fn restore(
             },
         };
         if ours {
-            if let Err(e) = copy_over(&o.backup, &o.path) {
+            if let Err(e) = journal.before_write(&o.path).and_then(|()| copy_over(&o.backup, &o.path)) {
                 failed.push((o.clone(), format!("{e:#}")));
                 continue;
             }
         } else {
             ui.log(&t!("engine-original-changed", path = o.path.display().to_string()));
         }
-        if let Err(e) = remove_backup(&o.backup) {
+        if let Err(e) = journal.remove_file(&o.backup) {
             ui.log(&t!("engine-warning", message = format!("{e:#}")));
         }
-        prune_parent(&o.backup, roots);
+        if let Some(parent) = o.backup.parent() {
+            journal.prune_empty_dirs(vec![parent.to_path_buf()], roots);
+        }
     }
     if !originals.is_empty() && failed.is_empty() {
         ui.log(&t!("engine-originals-restored", count = originals.len()));

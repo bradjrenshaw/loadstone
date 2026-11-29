@@ -446,7 +446,11 @@ engine-removing-previous = { $count ->
 engine-warning = Uyarı: { $message }
 # { $error } is a system error message.
 engine-warning-record-originals = Uyarı: geri yüklenmesi gereken orijinal dosyaların kaydı tutulamadı: { $error }
-engine-install-failed-rolling-back = Yükleme başarısız oldu; şu ana kadar yazılan dosyalar kaldırılıyor.
+engine-install-failed-rolling-back = Yükleme başarısız oldu; tüm dosyalar önceki hâline döndürülüyor.
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = Bu modun önceki bir yüklemesi tamamlanmadı; değiştirdiği dosyalar geri alınıyor.
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = Bazı dosyalar önceki hâline döndürülemedi; oyunu kapatıp yeniden deneyin.
 # Summary shown when an install or update finishes.
 engine-installed = { $name } { $version } yüklendi.
 # The user answered no to the release notes or development build question.

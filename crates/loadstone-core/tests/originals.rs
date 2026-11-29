@@ -314,8 +314,10 @@ fn hold_open(path: &Path) -> std::fs::File {
 }
 
 #[test]
-fn a_settle_failure_on_the_second_file_rolls_back_both() {
-    use loadstone_core::originals::{roll_back, settle, Pending};
+/// settle only decides: a failure in it leaves every backup for the
+/// install's journal to undo the steps with (tests/rollback.rs).
+fn a_settle_failure_removes_no_backup() {
+    use loadstone_core::originals::{settle, Pending};
     use loadstone_core::release::sha256_file;
 
     let fx = fixture();
@@ -339,14 +341,9 @@ fn a_settle_failure_on_the_second_file_rolls_back_both() {
     let written = vec![lua.clone(), core(&fx)];
 
     assert!(settle(&pending, &written).is_err());
-    assert!(kept.is_file() && core_backup.is_file(), "settle removes nothing");
-
     drop(unreadable);
-    roll_back(&pending, &written, &[fx.game_dir.clone(), fx.state_root.clone()]);
-    assert_eq!(read(&lua), "stock lua");
-    assert_eq!(read(&core(&fx)), "stock core");
-    assert!(!kept.exists());
-    assert!(!backups_dir(&fx).exists());
+    assert_eq!(read(&kept), "stock lua", "settle removes nothing");
+    assert_eq!(read(&core_backup), "stock core");
 }
 
 #[cfg(unix)]

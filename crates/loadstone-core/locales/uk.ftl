@@ -456,7 +456,11 @@ engine-removing-previous = { $count ->
 engine-warning = Попередження: { $message }
 # { $error } is a system error message.
 engine-warning-record-originals = Попередження: не вдалося записати список оригінальних файлів, які ще треба відновити: { $error }
-engine-install-failed-rolling-back = Помилка встановлення; видалення вже записаних файлів.
+engine-install-failed-rolling-back = Помилка встановлення; усі файли повертаються до попереднього стану.
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = Попереднє встановлення цього мода не завершилося; повертаються змінені ним файли.
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = Не вдалося повернути деякі файли до попереднього стану; закрийте гру й спробуйте ще раз.
 # Summary shown when an install or update finishes.
 engine-installed = Встановлено: { $name } { $version }.
 # The user answered no to the release notes or development build question.

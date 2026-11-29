@@ -139,6 +139,24 @@ impl StateStore {
         &self.root
     }
 
+    /// Where an install keeps what it replaces until it succeeds (SPEC 10):
+    /// beside the store, like the download cache, so the store's own
+    /// listing never sees it.
+    pub fn journal_dir(&self, game: &str, id: &str, game_dir: &Path) -> PathBuf {
+        self.journal_base().join(game).join(copy_key(game_dir)).join(id)
+    }
+
+    /// The folder holding every install journal; emptied folders under
+    /// it are pruned up to its parent.
+    pub fn journal_base(&self) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).join("rollback")
+    }
+
+    /// The install record of `id` in this game copy.
+    pub fn record_path(&self, game: &str, id: &str, game_dir: &Path) -> PathBuf {
+        self.file(game, id, game_dir)
+    }
+
     /// Where backups of a package's replaced game files live (SPEC 10.1).
     pub fn originals_dir(&self, game: &str, id: &str, game_dir: &Path) -> PathBuf {
         self.root
@@ -267,49 +285,14 @@ pub fn make_writable(path: &Path) -> std::io::Result<()> {
 /// Remove tracked files, then prune any directories that became empty (walking
 /// up, stopping at the given roots). Missing files are not errors.
 pub fn remove_tracked_files(files: &[PathBuf], stop_roots: &[PathBuf]) -> Vec<String> {
-    let mut errors = Vec::new();
-    let mut parents: Vec<PathBuf> = Vec::new();
-    for file in files {
-        if let Err(e) = make_writable(file) {
-            errors.push(format!("{}: {e}", file.display()));
-            continue;
-        }
-        match std::fs::remove_file(file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => errors.push(format!("{}: {e}", file.display())),
-        }
-        if let Some(p) = file.parent() {
-            parents.push(p.to_path_buf());
-        }
-    }
-    prune_empty_dirs(parents, stop_roots);
-    errors
+    crate::journal::Journal::untracked().remove_files(files, stop_roots)
 }
 
 /// Remove each directory that is empty, then its parents as they empty in
 /// turn, stopping at the given roots. A non-empty or missing directory ends
 /// that walk; nothing here is an error.
-pub fn prune_empty_dirs(mut dirs: Vec<PathBuf>, stop_roots: &[PathBuf]) {
-    dirs.sort();
-    dirs.dedup();
-    // Deepest first so nested empties collapse upward.
-    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    for mut dir in dirs {
-        loop {
-            if stop_roots.iter().any(|r| &dir == r) {
-                break;
-            }
-            match std::fs::remove_dir(&dir) {
-                Ok(()) => {}
-                Err(_) => break, // not empty, missing, or in use — all fine
-            }
-            match dir.parent() {
-                Some(p) => dir = p.to_path_buf(),
-                None => break,
-            }
-        }
-    }
+pub fn prune_empty_dirs(dirs: Vec<PathBuf>, stop_roots: &[PathBuf]) {
+    crate::journal::Journal::untracked().prune_empty_dirs(dirs, stop_roots)
 }
 
 fn _assert_is_send(_: &Path) {}

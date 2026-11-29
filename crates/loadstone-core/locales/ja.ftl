@@ -431,7 +431,11 @@ engine-removing-previous = 以前にインストールしたバージョン { $v
 engine-warning = 警告: { $message }
 # { $error } is a system error message.
 engine-warning-record-originals = 警告: これから復元する元のファイルを記録できませんでした: { $error }
-engine-install-failed-rolling-back = インストールに失敗しました。ここまでに書き込んだファイルを削除しています。
+engine-install-failed-rolling-back = インストールに失敗しました。すべてのファイルを元の状態に戻しています。
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = この MOD の以前のインストールが完了していません。変更されたファイルを元に戻しています。
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = 一部のファイルを元の状態に戻せませんでした。ゲームを閉じてから、もう一度お試しください。
 # Summary shown when an install or update finishes.
 engine-installed = { $name } { $version } をインストールしました。
 # The user answered no to the release notes or development build question.

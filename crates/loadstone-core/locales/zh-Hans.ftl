@@ -431,7 +431,11 @@ engine-removing-previous = 正在删除先前安装的版本 { $version }（{ $c
 engine-warning = 警告：{ $message }
 # { $error } is a system error message.
 engine-warning-record-originals = 警告：无法记录尚待恢复的原始文件：{ $error }
-engine-install-failed-rolling-back = 安装失败；正在删除已写入的文件。
+engine-install-failed-rolling-back = 安装失败；正在将所有文件恢复原状。
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = 此模组之前的一次安装未完成；正在恢复它更改过的文件。
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = 部分文件无法恢复原状；请关闭游戏后重试。
 # Summary shown when an install or update finishes.
 engine-installed = 已安装 { $name } { $version }。
 # The user answered no to the release notes or development build question.

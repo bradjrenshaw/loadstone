@@ -446,7 +446,11 @@ engine-removing-previous = { $count ->
 engine-warning = Figyelmeztetés: { $message }
 # { $error } is a system error message.
 engine-warning-record-originals = Figyelmeztetés: nem sikerült rögzíteni a még visszaállítandó eredeti fájlokat: { $error }
-engine-install-failed-rolling-back = A telepítés nem sikerült; az eddig kiírt fájlok eltávolítása.
+engine-install-failed-rolling-back = A telepítés nem sikerült; minden fájl visszaállítása az eredeti állapotába.
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = A mod egy korábbi telepítése nem fejeződött be; az általa módosított fájlok visszaállítása.
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = Néhány fájlt nem sikerült visszaállítani az eredeti állapotába; zárja be a játékot, és próbálja újra.
 # Summary shown when an install or update finishes.
 engine-installed = Telepítve: { $name } { $version }.
 # The user answered no to the release notes or development build question.

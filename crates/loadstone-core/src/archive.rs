@@ -240,13 +240,18 @@ pub fn extract_into(
             outcome.kept_existing.push(dest);
             continue;
         }
+        let existed = std::fs::symlink_metadata(&dest).is_ok();
         journal.before_write(&dest)?;
         crate::track::make_writable(&dest)
             .with_context(|| format!("failed to make {} writable", dest.display()))?;
-        // Tracked before the write, so a write cut short is still undone.
-        outcome.written.push(dest.clone());
-        std::fs::write(&dest, &entry.contents)
-            .with_context(|| format!("failed to write {}", dest.display()))?;
+        let wrote = std::fs::write(&dest, &entry.contents);
+        // A file this write created is tracked even when it was cut short.
+        // One already there that could not be replaced is not the
+        // package's to remove later.
+        if wrote.is_ok() || !existed {
+            outcome.written.push(dest.clone());
+        }
+        wrote.with_context(|| format!("failed to write {}", dest.display()))?;
         apply_mode(&dest, entry.mode)?;
     }
     Ok(())

@@ -13,7 +13,9 @@
 //!
 //! On failure [`Journal::roll_back`] undoes the notes newest first. On
 //! success [`Journal::commit`] deletes the log, which is the commit point,
-//! then the kept copies. A journal whose roll back could not finish (the
+//! then the kept copies; a log that can't be deleted just then (a scanner
+//! holds it open) gets a marker beside it instead, so it is never replayed
+//! over the finished install. A journal whose roll back could not finish (the
 //! game holds a file open) stays on disk holding only what is left, and
 //! [`Journal::recover`] finishes it before the next install or uninstall of
 //! that package.
@@ -31,6 +33,24 @@ use serde::{Deserialize, Serialize};
 use crate::track::make_writable;
 
 const LOG: &str = "log.jsonl";
+/// Beside a log that could not be deleted: the journal has nothing left to
+/// do, and the log must not be replayed.
+const DONE: &str = "done";
+
+/// The journal could not keep a copy of something about to be removed, so
+/// it was left where it is. Unlike a file that merely could not be deleted,
+/// this fails the install: going on would break the promise to put
+/// everything back.
+#[derive(Debug)]
+pub struct KeepFailed(String);
+
+impl std::fmt::Display for KeepFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to keep a copy of {} before removing it", self.0)
+    }
+}
+
+impl std::error::Error for KeepFailed {}
 
 /// One change the install made, with what undoes it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,7 +118,7 @@ impl Journal {
     /// Whether `dir` holds a journal that was never committed or whose
     /// roll back did not finish.
     pub fn is_pending(dir: &Path) -> bool {
-        dir.join(LOG).is_file()
+        dir.join(LOG).is_file() && !dir.join(DONE).exists()
     }
 
     /// Finish a journal left in `dir`: roll it back if its log is there,
@@ -108,9 +128,9 @@ impl Journal {
             return Ok(false);
         }
         let log = dir.join(LOG);
-        if !log.is_file() {
-            // Committed, but its copies were not all removed.
-            let _ = remove_tree_force(dir);
+        if !Self::is_pending(dir) {
+            // Finished, but not all of it could be removed then.
+            discard(dir)?;
             prune_up(dir, stop);
             return Ok(false);
         }
@@ -246,18 +266,25 @@ impl Journal {
             if std::fs::rename(path, &at).is_ok() {
                 return Ok(());
             }
-            if !meta.is_file() || std::fs::copy(path, &at).is_err() {
+            // It can't be moved (another drive, or the game holds it open):
+            // copied under a temporary name and renamed once whole, so a
+            // kept copy that exists is never one cut short by a crash.
+            let part = part_name(&at);
+            let copied =
+                meta.is_file() && std::fs::copy(path, &part).and_then(|_| std::fs::rename(&part, &at)).is_ok();
+            if !copied {
                 self.unrecord();
-                let _ = std::fs::remove_file(&at);
-                bail!("failed to keep a copy of {} before removing it", path.display());
+                make_writable(&part).ok();
+                let _ = std::fs::remove_file(&part);
+                return Err(KeepFailed(path.display().to_string()).into());
             }
         }
-        make_writable(path)?;
-        match std::fs::remove_file(path) {
+        let removed = make_writable(path).and_then(|()| match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+            Err(e) => Err(e),
+        });
+        removed.with_context(|| format!("failed to remove {}", path.display()))
     }
 
     /// Delete a folder and everything in it, kept whole.
@@ -271,9 +298,11 @@ impl Journal {
             if std::fs::rename(path, &at).is_ok() {
                 return Ok(());
             }
-            if let Err(e) = copy_tree(path, &at) {
+            // As for a file: whole under a temporary name first.
+            let part = part_name(&at);
+            if let Err(e) = copy_tree(path, &part).and_then(|()| Ok(std::fs::rename(&part, &at)?)) {
                 self.unrecord();
-                let _ = remove_tree_force(&at);
+                let _ = remove_tree_force(&part);
                 return Err(e).with_context(|| format!("failed to keep a copy of {} before removing it", path.display()));
             }
         }
@@ -281,20 +310,24 @@ impl Journal {
     }
 
     /// Remove tracked files, then prune the folders they leave empty, up to
-    /// the roots. Returns one message per file that could not be removed.
-    pub fn remove_files(&mut self, files: &[PathBuf], stop_roots: &[PathBuf]) -> Vec<String> {
+    /// the roots. Returns one message per file that could not be removed;
+    /// fails when a copy of one could not be kept first ([`KeepFailed`]).
+    pub fn remove_files(&mut self, files: &[PathBuf], stop_roots: &[PathBuf]) -> Result<Vec<String>> {
         let mut errors = Vec::new();
         let mut parents = Vec::new();
         for file in files {
             if let Err(e) = self.remove_file(file) {
-                errors.push(format!("{}: {e:#}", file.display()));
+                if e.is::<KeepFailed>() {
+                    return Err(e);
+                }
+                errors.push(format!("{e:#}"));
             }
             if let Some(p) = file.parent() {
                 parents.push(p.to_path_buf());
             }
         }
         self.prune_empty_dirs(parents, stop_roots);
-        errors
+        Ok(errors)
     }
 
     /// Remove each empty folder, then its parents as they empty in turn,
@@ -323,14 +356,17 @@ impl Journal {
     }
 
     /// The install succeeded: drop the journal. Removing the log is the
-    /// commit; the copies are removed after it.
-    pub fn commit(self, stop: &Path) -> Result<()> {
-        let Some(mut a) = self.active else { return Ok(()) };
+    /// commit, or marking it done when it can't be removed just now; the
+    /// copies are removed after it. Fails only when neither could be done,
+    /// and then the install must not be reported as finished: the log would
+    /// be replayed over it later. The journal is still whole then, to roll
+    /// back with.
+    pub fn commit(&mut self, stop: &Path) -> Result<()> {
+        let Some(a) = &mut self.active else { return Ok(()) };
         drop(a.log.take());
-        let log = a.dir.join(LOG);
-        std::fs::remove_file(&log).with_context(|| format!("failed to remove {}", log.display()))?;
-        let _ = remove_tree_force(&a.dir);
+        discard(&a.dir)?;
         prune_up(&a.dir, stop);
+        self.active = None;
         Ok(())
     }
 
@@ -355,7 +391,9 @@ impl Journal {
             }
         }
         if reasons.is_empty() {
-            let _ = remove_tree_force(&a.dir);
+            // Everything is back. A log that can't be removed or marked
+            // done would only be replayed over the same state.
+            let _ = discard(&a.dir);
             prune_up(&a.dir, stop);
             return Ok(());
         }
@@ -403,6 +441,9 @@ fn undo(dir: &Path, entry: &Entry) -> Result<()> {
                 return Ok(()); // it was never moved
             }
             if same_content(&kept, path) {
+                // The same bytes, but the install may have cleared the
+                // read-only flag (or changed the mode) to write them.
+                same_permissions(&kept, path);
                 make_writable(&kept).ok();
                 let _ = std::fs::remove_file(&kept);
                 return Ok(());
@@ -427,7 +468,12 @@ fn undo(dir: &Path, entry: &Entry) -> Result<()> {
                     return Ok(());
                 }
             }
-            merge_tree(&kept, path)?;
+            // Something there can't be removed now, or the kept folder
+            // can't be moved back. Its files are copied back and the kept
+            // folder stays whole until all of it is done, so a try that
+            // stops partway can start over without losing a file.
+            copy_back_tree(&kept, path)?;
+            remove_extras(&kept, path)?;
             let _ = remove_tree_force(&kept);
             Ok(())
         }
@@ -459,19 +505,78 @@ fn put_back_file(kept: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copy every file of the kept folder `from` back into `to`, file by file.
-fn merge_tree(from: &Path, to: &Path) -> Result<()> {
+/// Copy every file of the kept folder `from` back into `to`, leaving
+/// `from` as it is.
+fn copy_back_tree(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("failed to create {}", to.display()))?;
     for entry in std::fs::read_dir(from).with_context(|| format!("failed to read {}", from.display()))? {
         let entry = entry?;
         let src = entry.path();
         let dest = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            merge_tree(&src, &dest)?;
-        } else if !same_content(&src, &dest) {
-            put_back_file(&src, &dest)?;
+            copy_back_tree(&src, &dest)?;
+        } else if same_content(&src, &dest) {
+            same_permissions(&src, &dest);
+        } else {
+            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                if meta.is_dir() {
+                    bail!("failed to put back {}: a folder is in the way", dest.display());
+                }
+                make_writable(&dest).ok();
+            }
+            std::fs::copy(&src, &dest).with_context(|| format!("failed to put back {}", dest.display()))?;
         }
     }
+    Ok(())
+}
+
+/// Remove what is under `at` that the kept folder `kept` does not have:
+/// files and folders written after it was kept.
+fn remove_extras(kept: &Path, at: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(at).with_context(|| format!("failed to read {}", at.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let twin = kept.join(entry.file_name());
+        let is_dir = entry.file_type()?.is_dir();
+        match std::fs::symlink_metadata(&twin) {
+            Ok(meta) if is_dir && meta.is_dir() => remove_extras(&twin, &path)?,
+            Ok(meta) if !is_dir && !meta.is_dir() => {}
+            _ => remove_tree_force(&path).with_context(|| format!("failed to remove {}", path.display()))?,
+        }
+    }
+    Ok(())
+}
+
+/// Give `path` the permissions of `kept` (the read-only flag, the mode).
+fn same_permissions(kept: &Path, path: &Path) {
+    if let (Ok(want), Ok(have)) = (std::fs::metadata(kept), std::fs::metadata(path)) {
+        if want.permissions() != have.permissions() {
+            let _ = std::fs::set_permissions(path, want.permissions());
+        }
+    }
+}
+
+/// Where a copy is written before it takes its kept name.
+fn part_name(at: &Path) -> PathBuf {
+    let mut name = at.as_os_str().to_os_string();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// Drop a journal that has nothing left to do. The log goes first; when it
+/// can't be deleted (a scanner holds it open), a marker beside it says it
+/// is done, and the rest is removed by the next [`Journal::recover`].
+fn discard(dir: &Path) -> Result<()> {
+    let log = dir.join(LOG);
+    match std::fs::remove_file(&log) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return std::fs::write(dir.join(DONE), b"")
+                .with_context(|| format!("failed to remove {} ({e})", log.display()));
+        }
+    }
+    let _ = remove_tree_force(dir);
     Ok(())
 }
 

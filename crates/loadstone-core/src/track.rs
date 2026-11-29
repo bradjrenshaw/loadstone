@@ -285,7 +285,8 @@ pub fn make_writable(path: &Path) -> std::io::Result<()> {
 /// Remove tracked files, then prune any directories that became empty (walking
 /// up, stopping at the given roots). Missing files are not errors.
 pub fn remove_tracked_files(files: &[PathBuf], stop_roots: &[PathBuf]) -> Vec<String> {
-    crate::journal::Journal::untracked().remove_files(files, stop_roots)
+    // Nothing is kept here, so the only failure remove_files has can't happen.
+    crate::journal::Journal::untracked().remove_files(files, stop_roots).unwrap_or_else(|e| vec![format!("{e:#}")])
 }
 
 /// Remove each directory that is empty, then its parents as they empty in

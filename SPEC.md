@@ -832,7 +832,11 @@ NUL bytes) is refused rather than corrupted.
     says so and names the paths, and the journal keeps only what is left. The
     next install or uninstall of that mod in that copy of the game finishes
     putting them back before doing anything else, and the same happens when
-    Loadstone was closed partway through an install.
+    Loadstone was closed partway through an install. A mod being updated keeps
+    its previous record until the new one replaces it, so it still shows as
+    installed in the meantime.
+  - When a copy can't be kept (no room for it, say), the install fails there
+    and then, rather than go on without a way back.
   - The guarantee covers one package's install. Tool dependencies installed
     first are installs of their own, and stay installed when the mod's install
     then fails. A program a step starts can't be undone, which is why `run` is

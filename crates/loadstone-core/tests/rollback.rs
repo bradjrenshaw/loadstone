@@ -18,10 +18,12 @@ use loadstone_core::track::{InstalledState, StateStore};
 use loadstone_core::types::{GameManifest, ProjectManifest};
 
 /// An EngineUi that answers nothing and can run a hook when the engine
-/// announces its roll back.
+/// announces its roll back, or that it is extracting (the previous
+/// version's files are gone by then, and the new ones not yet written).
 #[derive(Default)]
 struct Ui {
     on_roll_back: Option<Box<dyn FnMut()>>,
+    on_extract: Option<Box<dyn FnMut()>>,
     log: Vec<String>,
 }
 
@@ -29,6 +31,11 @@ impl EngineUi for Ui {
     fn log(&mut self, message: &str) {
         if message == loadstone_core::t!("engine-install-failed-rolling-back") {
             if let Some(hook) = &mut self.on_roll_back {
+                hook();
+            }
+        }
+        if message == loadstone_core::t!("engine-extracting") {
+            if let Some(hook) = &mut self.on_extract {
                 hook();
             }
         }
@@ -421,6 +428,271 @@ fn an_update_of_a_mod_with_preserved_originals_keeps_them_when_it_fails() {
     let record = fx.store.load("testgame", "blindfold", &fx.game_dir).unwrap().unwrap();
     engine::uninstall(&fx.store, &record, Some(false), &mut Ui::default()).unwrap();
     assert_eq!(std::fs::read(fx.game_dir.join("core.dll")).unwrap(), b"stock core");
+}
+
+#[test]
+fn a_read_only_file_replaced_by_the_same_bytes_stays_read_only() {
+    let fx = unrecorded_copy();
+    // config.ini is read-only in the old copy, and the new archive carries
+    // the very same bytes for it.
+    let zip = make_zip(&[("Blindfold/main.lua", b"v2 main"), ("Blindfold/config.ini", b"old config")]);
+    fails_unchanged(&fx, &blindfold(failing_expect(), serde_json::json!({})), &zip, "payload missing");
+}
+
+#[test]
+fn a_legacy_folder_the_install_writes_into_comes_back_as_it_was() {
+    let fx = unrecorded_copy();
+    let manifest = blindfold(failing_expect(), serde_json::json!({ "cleanupLegacy": ["${game.mods}/Blindfold"] }));
+    fails_unchanged(&fx, &manifest, &v2_zip(), "payload missing");
+}
+
+/// Loadstone closed partway through an update: the engine never gets to
+/// roll back, and the journal stays as the install left it.
+#[test]
+fn an_update_cut_short_keeps_its_record_and_is_finished_by_the_next_install() {
+    let fx = fresh();
+    v1(&fx);
+    let before = snapshot(&fx);
+    let good = blindfold(serde_json::json!([]), serde_json::json!({}));
+    let mut ui = Ui { on_extract: Some(Box::new(|| panic!("closed mid-install"))), ..Default::default() };
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = install(&fx, &good, "2.0.0", &v2_zip(), &mut ui);
+    }));
+    assert!(cut.is_err());
+
+    // The previous version's files are in the journal, and its record is
+    // still there, so the mod still shows as installed and updating or
+    // uninstalling it reaches the engine, which finishes the journal.
+    assert!(!fx.mods().join("Blindfold/main.lua").exists());
+    let journal = fx.store.journal_dir("testgame", "blindfold", &fx.game_dir);
+    assert!(loadstone_core::journal::Journal::is_pending(&journal));
+    let record = fx.store.load("testgame", "blindfold", &fx.game_dir).unwrap().expect("the record survives");
+    assert_eq!(record.version, "1.0.0");
+
+    let mut ui = Ui::default();
+    let bad = blindfold(failing_expect(), serde_json::json!({}));
+    assert!(install(&fx, &bad, "2.0.0", &v2_zip(), &mut ui).is_err());
+    assert!(ui.log.contains(&loadstone_core::t!("engine-unfinished-install")), "{:?}", ui.log);
+    assert_unchanged(&before, &fx);
+}
+
+#[test]
+fn an_uninstall_after_an_update_cut_short_removes_the_previous_version() {
+    let fx = fresh();
+    let prior = v1(&fx);
+    let good = blindfold(serde_json::json!([]), serde_json::json!({}));
+    let mut ui = Ui { on_extract: Some(Box::new(|| panic!("closed mid-install"))), ..Default::default() };
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = install(&fx, &good, "2.0.0", &v2_zip(), &mut ui);
+    }));
+    assert!(cut.is_err());
+    let record = fx.store.load("testgame", "blindfold", &fx.game_dir).unwrap().expect("the record survives");
+    assert_eq!(record.files, prior.files);
+    engine::uninstall(&fx.store, &record, Some(false), &mut Ui::default()).unwrap();
+    assert!(!fx.mods().join("Blindfold").exists());
+    assert!(fx.store.load("testgame", "blindfold", &fx.game_dir).unwrap().is_none());
+    assert!(!fx.store.journal_base().exists());
+}
+
+/// An action whose copy can't replace what is there must not claim it: the
+/// next update or uninstall would delete a file the package never wrote.
+#[test]
+fn an_action_that_fails_to_replace_a_file_does_not_claim_it() {
+    let fx = fresh();
+    let mut state = v1(&fx);
+    // A folder stands where the action copies to, so the copy fails on
+    // every platform.
+    std::fs::create_dir_all(fx.game_dir.join("Docs")).unwrap();
+    state.actions = serde_json::from_value(serde_json::json!([
+        { "id": "preset", "label": "Apply preset", "steps": [
+            { "step": "copy-files", "from": "${game.mods}/Blindfold/main.lua", "to": "${gameDir}/Docs" }
+        ] }
+    ]))
+    .unwrap();
+    fx.store.save(&state).unwrap();
+    assert!(engine::run_action(&fx.store, &state, "preset", &mut Ui::default()).is_err());
+    let record = fx.store.load("testgame", "blindfold", &fx.game_dir).unwrap().unwrap();
+    assert_eq!(record.files, state.files);
+}
+
+/// Opens a file the way a running game holds one it has loaded: others may
+/// read it, but it can't be written, renamed or deleted until this is
+/// dropped.
+#[cfg(windows)]
+fn hold_open(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap()
+}
+
+/// A hook that holds `path` open from the moment it runs until the
+/// returned handle store is cleared.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+fn holding(path: PathBuf) -> (std::rc::Rc<std::cell::RefCell<Vec<std::fs::File>>>, Option<Box<dyn FnMut()>>) {
+    let held = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let store = held.clone();
+    (held, Some(Box::new(move || store.borrow_mut().push(hold_open(&path)))))
+}
+
+#[cfg(windows)]
+#[test]
+fn a_roll_back_the_game_blocks_is_finished_by_the_next_attempt_on_windows() {
+    let fx = unrecorded_copy();
+    let before = snapshot(&fx);
+    let manifest = blindfold(failing_expect(), serde_json::json!({}));
+
+    // The game opens two of the new version's files the moment the roll
+    // back starts: one that replaced an old file, one that is new.
+    let b = fx.mods().join("Blindfold");
+    let held = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (store, replaced, added) = (held.clone(), b.join("main.lua"), b.join("new/added.lua"));
+    let mut ui = Ui {
+        on_roll_back: Some(Box::new(move || {
+            store.borrow_mut().push(hold_open(&replaced));
+            store.borrow_mut().push(hold_open(&added));
+        })),
+        ..Default::default()
+    };
+    let err = install(&fx, &manifest, "2.0.0", &v2_zip(), &mut ui).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("payload missing"), "{text}");
+    assert!(text.contains(&loadstone_core::t!("engine-rollback-incomplete")), "{text}");
+    assert!(text.contains("main.lua") && text.contains("added.lua"), "the error names what is left: {text}");
+    let journal = fx.store.journal_dir("testgame", "blindfold", &fx.game_dir);
+    assert!(loadstone_core::journal::Journal::is_pending(&journal), "what is left stays in the journal");
+    // Everything the game does not hold is already back.
+    assert_eq!(std::fs::read(b.join("lovely.toml")).unwrap(), b"old toml");
+    assert_eq!(std::fs::read(b.join("old_only.lua")).unwrap(), b"only in the old copy");
+    assert!(!b.join("readme.txt").exists());
+
+    // The game closes. The next attempt puts the rest back before it
+    // starts, then fails and rolls back on its own.
+    held.borrow_mut().clear();
+    let mut ui = Ui::default();
+    let err = install(&fx, &manifest, "2.0.0", &v2_zip(), &mut ui).unwrap_err();
+    assert!(format!("{err:#}").contains("payload missing"));
+    assert!(ui.log.contains(&loadstone_core::t!("engine-unfinished-install")), "{:?}", ui.log);
+    assert_unchanged(&before, &fx);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_uninstall_finishes_a_blocked_roll_back_of_an_update_first_on_windows() {
+    let fx = fresh();
+    let prior = v1(&fx);
+    let blindfold_dir = fx.mods().join("Blindfold");
+    let (held, hook) = holding(blindfold_dir.join("readme.txt"));
+    let mut ui = Ui { on_roll_back: hook, ..Default::default() };
+    let manifest = blindfold(failing_expect(), serde_json::json!({}));
+    assert!(install(&fx, &manifest, "2.0.0", &v2_zip(), &mut ui).is_err());
+    assert!(blindfold_dir.join("readme.txt").exists(), "the held file could not go");
+    held.borrow_mut().clear();
+
+    // Uninstalling the previous version finishes the roll back first, so
+    // neither version's files are left.
+    engine::uninstall(&fx.store, &prior, Some(false), &mut Ui::default()).unwrap();
+    assert!(!blindfold_dir.exists(), "{:?}", std::fs::read_dir(&blindfold_dir).map(|d| d.count()));
+    assert!(fx.store.load("testgame", "blindfold", &fx.game_dir).unwrap().is_none());
+    assert!(!fx.store.journal_base().exists());
+}
+
+/// The game is running and holds one of the mod's files for the whole
+/// update: the file can't be moved into the journal (so it is copied), nor
+/// deleted, nor replaced.
+#[cfg(windows)]
+#[test]
+fn an_update_while_the_game_holds_a_file_fails_and_changes_nothing() {
+    let fx = fresh();
+    v1(&fx);
+    let before = snapshot(&fx);
+    let _held = hold_open(&fx.mods().join("Blindfold/main.lua"));
+    let good = blindfold(serde_json::json!([]), serde_json::json!({}));
+    let err = install(&fx, &good, "2.0.0", &v2_zip(), &mut Ui::default()).unwrap_err();
+    assert!(format!("{err:#}").contains("main.lua"), "{err:#}");
+    assert_unchanged(&before, &fx);
+    assert_eq!(fx.store.load("testgame", "blindfold", &fx.game_dir).unwrap().unwrap().version, "1.0.0");
+}
+
+/// The same for a whole folder removed by cleanupLegacy: with a file in it
+/// held, the folder is kept by copying, and can't then be deleted.
+#[cfg(windows)]
+#[test]
+fn a_legacy_folder_the_game_holds_a_file_in_is_left_as_it_was() {
+    let fx = unrecorded_copy();
+    write(&fx.mods().join("BlindfoldLegacy/init.lua"), b"legacy init");
+    write(&fx.mods().join("BlindfoldLegacy/lib/deep/x.lua"), b"legacy deep");
+    let before = snapshot(&fx);
+    let _held = hold_open(&fx.mods().join("BlindfoldLegacy/lib/deep/x.lua"));
+    // cleanupLegacy only warns about what it can't remove, so the expect
+    // check is what fails this install.
+    let manifest =
+        blindfold(failing_expect(), serde_json::json!({ "cleanupLegacy": ["${game.mods}/BlindfoldLegacy"] }));
+    fails_unchanged(&fx, &manifest, &v2_zip(), "payload missing");
+    assert_unchanged(&before, &fx);
+}
+
+/// A folder kept whole and written into again, with one of its new files
+/// held when the roll back runs: the first try can't finish, and nothing it
+/// already put back may be lost when the next one starts over.
+#[cfg(windows)]
+#[test]
+fn a_blocked_roll_back_of_a_rewritten_legacy_folder_loses_nothing() {
+    let fx = unrecorded_copy();
+    let before = snapshot(&fx);
+    let manifest = blindfold(failing_expect(), serde_json::json!({ "cleanupLegacy": ["${game.mods}/Blindfold"] }));
+    let (held, hook) = holding(fx.mods().join("Blindfold/main.lua"));
+    let mut ui = Ui { on_roll_back: hook, ..Default::default() };
+    let err = install(&fx, &manifest, "2.0.0", &v2_zip(), &mut ui).unwrap_err();
+    assert!(format!("{err:#}").contains(&loadstone_core::t!("engine-rollback-incomplete")), "{err:#}");
+
+    held.borrow_mut().clear();
+    assert!(install(&fx, &manifest, "2.0.0", &v2_zip(), &mut Ui::default()).is_err());
+    assert_unchanged(&before, &fx);
+}
+
+/// A scanner holds the journal's log when the install finishes, so the log
+/// can't be deleted. The install still counts as finished: nothing later
+/// may roll it back.
+#[cfg(windows)]
+#[test]
+fn a_finished_install_is_not_rolled_back_when_its_log_could_not_be_deleted() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+
+    let fx = fresh();
+    let log = fx.store.journal_dir("testgame", "blindfold", &fx.game_dir).join("log.jsonl");
+    let held = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (store, path) = (held.clone(), log.clone());
+    let mut ui = Ui {
+        on_extract: Some(Box::new(move || {
+            let file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).open(&path).unwrap();
+            store.borrow_mut().push(file);
+        })),
+        ..Default::default()
+    };
+    let good = blindfold(serde_json::json!([]), serde_json::json!({}));
+    install(&fx, &good, "2.0.0", &v2_zip(), &mut ui).unwrap();
+    assert!(log.exists(), "the log really was held");
+    let journal = fx.store.journal_dir("testgame", "blindfold", &fx.game_dir);
+    assert!(!loadstone_core::journal::Journal::is_pending(&journal));
+    held.borrow_mut().clear();
+    let before = snapshot(&fx);
+
+    // A later install that fails goes back to 2.0.0, not to before it.
+    let mut ui = Ui::default();
+    let bad = blindfold(failing_expect(), serde_json::json!({}));
+    let zip = make_zip(&[("Blindfold/main.lua", b"v3 main")]);
+    assert!(install(&fx, &bad, "3.0.0", &zip, &mut ui).is_err());
+    assert!(!ui.log.contains(&loadstone_core::t!("engine-unfinished-install")), "{:?}", ui.log);
+    assert_eq!(std::fs::read(fx.mods().join("Blindfold/main.lua")).unwrap(), b"v2 main");
+    assert_eq!(fx.store.load("testgame", "blindfold", &fx.game_dir).unwrap().unwrap().version, "2.0.0");
+    // The leftover journal is gone too, so only that differs from before.
+    assert!(!fx.store.journal_base().exists());
+    let after = snapshot(&fx);
+    for (path, node) in &after {
+        assert_eq!(before.get(path), Some(node), "{}", path.display());
+    }
 }
 
 /// Whether permissions stop this process (they don't for root).

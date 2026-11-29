@@ -163,11 +163,15 @@ pub fn install(
     let journal_stop = journal_stop(store);
     recover_unfinished(&journal_dir, &journal_stop, ui)?;
     let mut journal = Journal::begin(&journal_dir)?;
-    match install_journaled(store, ctx, plan, &artifacts, &mut journal, ui) {
+    // An install whose journal can't be closed is not finished: left open,
+    // the journal would be rolled back over it by the next install or
+    // uninstall. So it goes back now, like any other failure.
+    let installed = install_journaled(store, ctx, plan, &artifacts, &mut journal, ui).and_then(|done| {
+        journal.commit(&journal_stop)?;
+        Ok(done)
+    });
+    match installed {
         Ok((mut state, settled)) => {
-            if let Err(e) = journal.commit(&journal_stop) {
-                ui.log(&t!("engine-warning", message = format!("{e:#}")));
-            }
             // An adopted original that can't go back yet joins the record,
             // so the next update or uninstall puts it back.
             let deferred = settled.finish(&backup_roots(store, &roots_of(ctx)), ui);
@@ -215,14 +219,16 @@ fn install_journaled(
         refuse_links_over(&prior.files, &prior.roots)?;
         refuse_links_over(&original_paths(prior), &prior.roots)?;
         ui.log(&t!("engine-removing-previous", version = &prior.version, count = prior.files.len()));
-        let errors = journal.remove_files(&prior.files, &roots_of(ctx));
+        let errors = journal.remove_files(&prior.files, &roots_of(ctx))?;
         for e in &errors {
             ui.log(&t!("engine-warning", message = e));
         }
         // The previous version's replaced game files go back to their
         // originals; this version keeps them afresh below.
         restore_originals(store, prior, journal, ui)?;
-        store.remove(&plan.game_id, &plan.manifest.id, &ctx.game_dir)?;
+        // The previous record stays until the new one replaces it below:
+        // if Loadstone is closed before then, the mod still shows as
+        // installed, and updating or uninstalling it finishes the journal.
     }
 
     // 3b. Files a pre-manager installer left behind. Run on every install,
@@ -704,11 +710,16 @@ fn run_steps_inner(
                         ctx.resolve_path(to)?
                     };
                     ctx.check_write_allowed(&dest)?;
+                    let existed = std::fs::symlink_metadata(&dest).is_ok();
                     journal.before_write(&dest)?;
-                    written.push(dest.clone());
-                    std::fs::copy(&src, &dest).with_context(|| {
-                        format!("failed to copy {} to {}", src.display(), dest.display())
-                    })?;
+                    let copied = std::fs::copy(&src, &dest);
+                    // A file this copy created is tracked even when it was
+                    // cut short. One already there that could not be
+                    // replaced is not the package's to remove later.
+                    if copied.is_ok() || !existed {
+                        written.push(dest.clone());
+                    }
+                    copied.with_context(|| format!("failed to copy {} to {}", src.display(), dest.display()))?;
                 }
             }
             Step::EnsureDirs { paths, .. } => {
@@ -771,7 +782,7 @@ fn run_steps_inner(
                     }
                 }
                 let roots = roots_of(ctx);
-                for e in journal.remove_files(&files, &roots) {
+                for e in journal.remove_files(&files, &roots)? {
                     ui.log(&t!("engine-warning", message = e));
                 }
                 // A matched directory goes too once it is empty (a loader's

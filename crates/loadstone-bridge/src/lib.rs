@@ -590,7 +590,9 @@ fn update_source_for(profile: &Profile) -> Option<String> {
             let notes = Rc::new(RefCell::new(Vec::new()));
             let (mut fetcher, sources) = build_resolver(&profile.registries, notes).ok()?;
             let mut resolver = Resolver::from_sources(&sources, &mut fetcher).ok()?;
-            resolver.resolve_project(&id).ok()?.release_source
+            // Not resolve_project: it refuses a package file written for
+            // a newer Loadstone, and that is when updating matters most.
+            resolver.release_source_of(&id)
         }
     }
 }
@@ -934,6 +936,11 @@ fn fetch_catalog_inner(embedded: &str, state_dir: &str) -> Result<Catalog> {
                     let hidden = before - list.len();
                     if hidden > 0 {
                         notes.borrow_mut().push(t!("page-catalog-hidden-mods", count = hidden));
+                    }
+                    // Mods written for a newer Loadstone are left out too,
+                    // with the way to get them back.
+                    if !r.too_new.is_empty() {
+                        notes.borrow_mut().push(t!("page-catalog-too-new-mods"));
                     }
                     for m in &list {
                         if installed.iter().any(|s| s.id == m.manifest.id) {

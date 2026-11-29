@@ -198,7 +198,7 @@ fn pref_items(ctx: &auth::AuthContext, scope: &Scope) -> Result<Vec<SettingItem>
                     vec![ChoiceItem { value: String::new(), label: t!("language-system") }];
                 opts.extend(i18n::LANGUAGES.iter().map(|l| ChoiceItem {
                     value: l.tag.to_string(),
-                    label: l.name.to_string(),
+                    label: l.picker_label(),
                 }));
                 ("choice", opts)
             }
@@ -285,6 +285,13 @@ fn set_pref(ctx: &auth::AuthContext, scope: &Scope, key: &str, raw: &str) -> Res
 pub fn init_language(embedded: &str) {
     if let Some(tag) = std::env::var("LOADSTONE_LANGUAGE").ok().filter(|t| !t.trim().is_empty()) {
         i18n::set_language(&tag);
+        return;
+    }
+    // A smoke run's output is compared as text, so it is English whatever
+    // the machine's language or the saved setting. LOADSTONE_LANGUAGE,
+    // above, still previews a translation in one.
+    if std::env::var_os("LOADSTONE_SMOKE_OUT").is_some() {
+        i18n::set_language("en");
         return;
     }
     let saved = with_ctx(embedded, |ctx| ctx.prefs.get(loadstone_core::prefs::PREF_LANGUAGE, None));

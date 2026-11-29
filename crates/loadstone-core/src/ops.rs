@@ -470,7 +470,12 @@ pub fn install(opts: &InstallOptions, ui: &mut dyn EngineUi) -> Result<String> {
         // The tester passwords come along, so a tester-only mod can depend
         // on a tester-only tool.
         let mut dep_resolver =
-            Resolver { scopes: dep_scopes, fetcher: &mut fetcher, passwords: opts.tester_passwords.clone() };
+            Resolver {
+            scopes: dep_scopes,
+            fetcher: &mut fetcher,
+            passwords: opts.tester_passwords.clone(),
+            too_new: Vec::new(),
+        };
         // Install options belong to the mod; its tools are installed without.
         let mod_options = std::mem::take(&mut ctx.options);
         for dep in &manifest.dependencies {

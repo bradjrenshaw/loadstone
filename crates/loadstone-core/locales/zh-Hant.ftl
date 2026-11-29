@@ -206,8 +206,12 @@ gui-accounts-empty = 沒有帳戶。請使用「登入」新增帳戶。
 gui-rule-line = { $pattern } 使用 { $account }
 # Placeholder line when there are no account rules.
 gui-rules-empty = 沒有規則。
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = 請貼上 { $site } 權杖。權杖會先經 { $site } 驗證，然後儲存在 Windows 認證管理員中。
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = 請貼上 { $site } 權杖。權杖會先經 { $site } 驗證，然後儲存在 Windows 認證管理員中。
+gui-add-token-prompt-macos = 請貼上 { $site } 權杖。權杖會先經 { $site } 驗證，然後儲存在 macOS 鑰匙圈中。
+gui-add-token-prompt-other = 請貼上 { $site } 權杖。權杖會先經 { $site } 驗證，然後儲存在 系統認證存放區中。
 gui-add-token-title = 新增權杖
 gui-status-account-added = 已新增帳戶 { $account }。
 gui-token-not-added-title = 未新增權杖
@@ -283,6 +287,9 @@ page-catalog-tester-preview = { $name }（測試人員預覽）
 page-catalog-no-registries = 尚未設定模組來源；僅顯示已安裝的模組。
 # Note above the mod list: mods that cannot run on this operating system or processor are left out.
 page-catalog-hidden-mods = 已隱藏 { $count } 個不適用於這部電腦的模組。
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = 部分模組需要較新版本的 Loadstone，因此已隱藏。請更新 Loadstone 以檢視這些模組。
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = 無法載入模組來源：{ $error }
 

@@ -211,8 +211,12 @@ gui-accounts-empty = Žádné účty. Přidejte účet tlačítkem Přihlásit s
 gui-rule-line = { $pattern } používá účet { $account }
 # Placeholder line when there are no account rules.
 gui-rules-empty = Žádná pravidla.
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = Vložte token z webu { $site }. Bude ověřen na webu { $site } a poté uložen do Správce pověření systému Windows.
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = Vložte token z webu { $site }. Bude ověřen na webu { $site } a poté uložen do Správce pověření systému Windows.
+gui-add-token-prompt-macos = Vložte token z webu { $site }. Bude ověřen na webu { $site } a poté uložen do Klíčenky v systému macOS.
+gui-add-token-prompt-other = Vložte token z webu { $site }. Bude ověřen na webu { $site } a poté uložen do systémového úložiště pověření.
 gui-add-token-title = Přidat token
 gui-status-account-added = Přidán účet { $account }.
 gui-token-not-added-title = Token nebyl přidán
@@ -303,6 +307,9 @@ page-catalog-hidden-mods = { $count ->
     [many] { $count } modu, které nejsou pro tento počítač k dispozici, je skryto.
    *[other] { $count } modů, které nejsou pro tento počítač k dispozici, je skryto.
 }
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = Některé mody vyžadují novější verzi aplikace Loadstone a jsou skryté. Aktualizujte Loadstone, aby se zobrazily.
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Registry se nepodařilo načíst: { $error }
 

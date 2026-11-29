@@ -209,8 +209,12 @@ gui-accounts-empty = Nincsenek fiókok. Fiókot a Bejelentkezés gombbal adhat h
 gui-rule-line = { $pattern }: a(z) { $account } fiókot használja
 # Placeholder line when there are no account rules.
 gui-rules-empty = Nincsenek szabályok.
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = Illesszen be egy { $site }-tokent. A program ellenőrzi a(z) { $site } webhelyen, majd a Windows Hitelesítőadat-kezelőben tárolja.
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = Illesszen be egy { $site }-tokent. A program ellenőrzi a(z) { $site } webhelyen, majd a Windows Hitelesítőadat-kezelőben tárolja.
+gui-add-token-prompt-macos = Illesszen be egy { $site }-tokent. A program ellenőrzi a(z) { $site } webhelyen, majd a macOS Kulcskarikában tárolja.
+gui-add-token-prompt-other = Illesszen be egy { $site }-tokent. A program ellenőrzi a(z) { $site } webhelyen, majd a rendszer hitelesítőadat-tárolójában tárolja.
 gui-add-token-title = Token hozzáadása
 gui-status-account-added = Fiók hozzáadva: { $account }.
 gui-token-not-added-title = A token nincs hozzáadva
@@ -295,6 +299,9 @@ page-catalog-hidden-mods = { $count ->
     [one] { $count } mod rejtve van, mert ezen a számítógépen nem érhető el.
    *[other] { $count } mod rejtve van, mert ezen a számítógépen nem érhető el.
 }
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = Néhány modhoz a Loadstone újabb verziója szükséges, ezért rejtve vannak. Frissítse a Loadstone-t a megjelenítésükhöz.
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Nem sikerült betölteni a jegyzékeket: { $error }
 

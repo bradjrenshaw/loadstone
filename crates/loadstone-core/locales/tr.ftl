@@ -209,8 +209,12 @@ gui-accounts-empty = Hesap yok. Hesap eklemek için Oturum aç düğmesini kulla
 gui-rule-line = { $pattern } için kullanılan hesap: { $account }
 # Placeholder line when there are no account rules.
 gui-rules-empty = Kural yok.
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = Bir { $site } belirteci yapıştırın. Belirteç { $site } ile doğrulanır, ardından Windows Kimlik Bilgileri Yöneticisi'nde saklanır.
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = Bir { $site } belirteci yapıştırın. Belirteç { $site } ile doğrulanır, ardından Windows Kimlik Bilgileri Yöneticisi'nde saklanır.
+gui-add-token-prompt-macos = Bir { $site } belirteci yapıştırın. Belirteç { $site } ile doğrulanır, ardından macOS Anahtar Zinciri'nde saklanır.
+gui-add-token-prompt-other = Bir { $site } belirteci yapıştırın. Belirteç { $site } ile doğrulanır, ardından sistemin kimlik bilgisi deposunda saklanır.
 gui-add-token-title = Belirteç ekle
 gui-status-account-added = Hesap eklendi: { $account }.
 gui-token-not-added-title = Belirteç eklenmedi
@@ -295,6 +299,9 @@ page-catalog-hidden-mods = { $count ->
     [one] Bu bilgisayarda kullanılamayan { $count } mod gizlendi.
    *[other] Bu bilgisayarda kullanılamayan { $count } mod gizlendi.
 }
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = Bazı modlar Loadstone'un daha yeni bir sürümünü gerektirdiği için gizlendi. Bunları görmek için Loadstone'u güncelleyin.
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Kayıt defterleri yüklenemedi: { $error }
 

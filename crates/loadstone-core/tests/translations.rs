@@ -147,3 +147,43 @@ fn newer_manifests_are_refused_with_an_update_message() {
     let err = loadstone_core::types::check_manifest_version(&doc).unwrap_err();
     assert!(err.to_string().contains("newer version of Loadstone"), "{err}");
 }
+
+#[test]
+fn a_mod_for_a_newer_loadstone_is_counted_and_its_installer_can_still_update() {
+    use loadstone_core::registry::{HttpFetcher, Resolver};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = tmp.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let write = |name: &str, doc: Value| {
+        std::fs::write(registry.join(name), serde_json::to_string(&doc).unwrap()).unwrap();
+    };
+    write("today.json", json!({ "manifestVersion": 1, "id": "today", "name": "Today", "game": "g", "install": [] }));
+    // Fields in shapes this build doesn't know: only the version says why.
+    write(
+        "tomorrow.json",
+        json!({
+            "manifestVersion": MANIFEST_VERSION + 1, "id": "tomorrow", "name": ["a", "new", "shape"],
+            "source": "github:someone/tomorrow"
+        }),
+    );
+
+    let sources = vec![registry.to_string_lossy().into_owned()];
+    let mut fetcher = HttpFetcher::new(Some(tmp.path().join("cache")), Box::new(|_| {})).unwrap();
+    let mut resolver = Resolver::from_sources(&sources, &mut fetcher).unwrap();
+
+    // The list leaves it out and says so, instead of dropping it silently.
+    let listed: Vec<String> = resolver.list_mods().unwrap().into_iter().map(|m| m.manifest.id).collect();
+    assert_eq!(listed, vec!["today"]);
+    assert_eq!(resolver.too_new, vec!["tomorrow"]);
+
+    // Opening it gives the update message.
+    let err = resolver.resolve_project("tomorrow").unwrap_err();
+    assert!(format!("{err:#}").contains("newer version of Loadstone"), "{err:#}");
+
+    // A standalone installer pinned to it still finds where its own
+    // update comes from.
+    assert_eq!(resolver.release_source_of("tomorrow").as_deref(), Some("github:someone/tomorrow"));
+    assert_eq!(resolver.release_source_of("today"), None, "a local registry has no release source");
+    assert_eq!(resolver.release_source_of("missing"), None);
+}

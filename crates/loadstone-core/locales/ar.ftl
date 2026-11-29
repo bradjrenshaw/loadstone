@@ -213,8 +213,12 @@ gui-accounts-empty = لا توجد حسابات. استخدم تسجيل الد�
 gui-rule-line = { $pattern } يستخدم { $account }
 # Placeholder line when there are no account rules.
 gui-rules-empty = لا توجد قواعد.
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = الصق رمزًا مميزًا من { $site }. سيتم التحقق منه لدى { $site }، ثم يُخزَّن في إدارة بيانات الاعتماد في Windows.
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = الصق رمزًا مميزًا من { $site }. سيتم التحقق منه لدى { $site }، ثم يُخزَّن في إدارة بيانات الاعتماد في Windows.
+gui-add-token-prompt-macos = الصق رمزًا مميزًا من { $site }. سيتم التحقق منه لدى { $site }، ثم يُخزَّن في سلسلة المفاتيح في macOS.
+gui-add-token-prompt-other = الصق رمزًا مميزًا من { $site }. سيتم التحقق منه لدى { $site }، ثم يُخزَّن في مخزن بيانات الاعتماد في النظام.
 gui-add-token-title = إضافة رمز مميز
 gui-status-account-added = تمت إضافة الحساب { $account }.
 gui-token-not-added-title = لم تتم إضافة الرمز المميز
@@ -311,6 +315,9 @@ page-catalog-hidden-mods = { $count ->
     [many] تم إخفاء { $count } تعديلًا غير متاح لهذا الكمبيوتر.
    *[other] تم إخفاء { $count } تعديل غير متاح لهذا الكمبيوتر.
 }
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = بعض التعديلات تحتاج إلى إصدار أحدث من Loadstone ولذلك تم إخفاؤها. حدّث Loadstone لعرضها.
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = تعذّر تحميل الفهارس: { $error }
 

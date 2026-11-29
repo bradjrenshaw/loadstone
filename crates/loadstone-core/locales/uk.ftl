@@ -211,8 +211,12 @@ gui-accounts-empty = Немає облікових записів. Щоб дод
 gui-rule-line = { $pattern }: обліковий запис { $account }
 # Placeholder line when there are no account rules.
 gui-rules-empty = Немає правил.
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = Вставте токен { $site }. Його буде перевірено на сайті { $site }, а потім збережено в диспетчері облікових даних Windows.
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = Вставте токен { $site }. Його буде перевірено на сайті { $site }, а потім збережено в диспетчері облікових даних Windows.
+gui-add-token-prompt-macos = Вставте токен { $site }. Його буде перевірено на сайті { $site }, а потім збережено у В'язці ключів macOS.
+gui-add-token-prompt-other = Вставте токен { $site }. Його буде перевірено на сайті { $site }, а потім збережено у системному сховищі облікових даних.
 gui-add-token-title = Додавання токена
 gui-status-account-added = Додано обліковий запис { $account }.
 gui-token-not-added-title = Токен не додано
@@ -303,6 +307,9 @@ page-catalog-hidden-mods = { $count ->
     [many] Приховано { $count } модів, недоступних для цього комп’ютера.
    *[other] Приховано { $count } мода, недоступних для цього комп’ютера.
 }
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = Деяким модам потрібна новіша версія Loadstone, тому їх приховано. Оновіть Loadstone, щоб побачити їх.
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Не вдалося завантажити реєстри: { $error }
 

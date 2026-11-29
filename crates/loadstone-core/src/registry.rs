@@ -276,6 +276,10 @@ pub struct Resolver<'a> {
     /// password unlocks only what its own registry, or its own package,
     /// says it does.
     pub passwords: Vec<String>,
+    /// Ids of the mods the last [`Resolver::list_mods`] left out because
+    /// their package files are written for a newer Loadstone (SPEC 17), so
+    /// a frontend can say why they are missing.
+    pub too_new: Vec<String>,
 }
 
 fn read_docs(dir: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
@@ -312,7 +316,7 @@ impl<'a> Resolver<'a> {
         fetcher: &'a mut dyn RegistryFetcher,
     ) -> Result<Self> {
         let mut scopes = Vec::new();
-        let mut resolver = Resolver { scopes: Vec::new(), fetcher, passwords: Vec::new() };
+        let mut resolver = Resolver { scopes: Vec::new(), fetcher, passwords: Vec::new(), too_new: Vec::new() };
         for source in sources {
             let dir = resolver.fetcher.fetch(source)?;
             let src = source::is_remote(source).then(|| source.clone());
@@ -437,6 +441,53 @@ impl<'a> Resolver<'a> {
         bail!("{}", crate::t!("core-registry-package-not-found", id = id))
     }
 
+    /// The repo a package's releases come from, read without the
+    /// manifest-version check or the typed parse. For self-update only: a
+    /// standalone installer has to find its successor even when its mod's
+    /// package file is written for a newer Loadstone, which is exactly
+    /// when the user is told to update (SPEC 17).
+    pub fn release_source_of(&mut self, id: &str) -> Option<String> {
+        let is_package =
+            |doc: &serde_json::Value| doc_id(doc) == id && doc_kind(doc) != "link" && doc_kind(doc) != "game";
+        let own_source =
+            |doc: &serde_json::Value| doc.get("source").and_then(serde_json::Value::as_str).map(str::to_string);
+        for scope in &self.scopes {
+            for (_, doc) in read_docs(&scope.dir).unwrap_or_default() {
+                if is_package(&doc) {
+                    return own_source(&doc).or_else(|| scope.source.clone());
+                }
+            }
+        }
+        let mut links: Vec<(usize, LinkEntry)> = Vec::new();
+        for (rank, scope) in self.scopes.iter().enumerate() {
+            for (_, doc) in read_docs(&scope.dir).unwrap_or_default() {
+                if doc_kind(&doc) != "link" {
+                    continue;
+                }
+                let Ok(link) = serde_json::from_value::<LinkEntry>(doc) else { continue };
+                let allowlisted = link.packages.iter().any(|p| p == id);
+                if allowlisted || link.packages.is_empty() {
+                    links.push((if allowlisted { rank } else { rank + 1000 }, link));
+                }
+            }
+        }
+        links.sort_by_key(|(rank, _)| *rank);
+        for (_, link) in links {
+            let fetched = if link.packages.is_empty() {
+                self.fetcher.fetch(&link.source)
+            } else {
+                self.fetcher.fetch_packages(&link.source, &link.packages)
+            };
+            let Ok(dir) = fetched else { continue };
+            for (_, doc) in read_docs(&dir).unwrap_or_default() {
+                if is_package(&doc) {
+                    return own_source(&doc).or_else(|| Some(link.source.clone()));
+                }
+            }
+        }
+        None
+    }
+
     /// Resolve a game id through the chain for a package found in
     /// `innermost`: that scope's directory first, then every scope in order.
     pub fn resolve_game(&mut self, id: &str, innermost: &Scope) -> Result<GameManifest> {
@@ -459,13 +510,20 @@ impl<'a> Resolver<'a> {
     pub fn list_mods(&mut self) -> Result<Vec<ResolvedPackage>> {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
+        self.too_new.clear();
         // Full files.
         for scope in self.scopes.clone() {
             let registry = crate::testers::read(&scope.dir);
             for (_, doc) in read_docs(&scope.dir)? {
                 if doc_kind(&doc) == "mod" && !doc_id(&doc).is_empty() {
                     let id = doc_id(&doc).to_string();
-                    if seen.insert(id) {
+                    if seen.insert(id.clone()) {
+                        // Written for a newer Loadstone: not listed, but
+                        // counted, never dropped without a word.
+                        if crate::types::check_manifest_version(&doc).is_err() {
+                            self.too_new.push(id);
+                            continue;
+                        }
                         if let Ok(manifest) = serde_json::from_value::<ProjectManifest>(doc) {
                             if manifest.kind == Kind::Mod {
                                 let release_source =
@@ -520,6 +578,16 @@ impl<'a> Resolver<'a> {
                     continue;
                 }
                 if seen.contains(&id) {
+                    continue;
+                }
+                if crate::types::check_manifest_version(&doc).is_err() {
+                    // Its password, if it has one, can't be trusted to
+                    // mean what this build thinks: a tester-only link
+                    // keeps it out of sight altogether.
+                    if !link.testers {
+                        seen.insert(id.clone());
+                        self.too_new.push(id);
+                    }
                     continue;
                 }
                 let Ok(manifest) = serde_json::from_value::<ProjectManifest>(doc) else { continue };

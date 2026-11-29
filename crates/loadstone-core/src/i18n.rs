@@ -31,19 +31,22 @@ pub struct Language {
     pub tag: &'static str,
     /// The language's name in that language, for the language picker.
     pub name: &'static str,
+    /// Its name in English, shown beside `name` in the picker.
+    pub english: &'static str,
     /// Written right to left (the frontend mirrors its layout).
     pub rtl: bool,
     source: &'static str,
 }
 
 macro_rules! language {
-    ($tag:literal, $name:literal) => {
-        language!($tag, $name, false)
+    ($tag:literal, $name:literal, $english:literal) => {
+        language!($tag, $name, $english, false)
     };
-    ($tag:literal, $name:literal, $rtl:literal) => {
+    ($tag:literal, $name:literal, $english:literal, $rtl:literal) => {
         Language {
             tag: $tag,
             name: $name,
+            english: $english,
             rtl: $rtl,
             source: include_str!(concat!("../locales/", $tag, ".ftl")),
         }
@@ -53,24 +56,38 @@ macro_rules! language {
 /// Every interface language, English first (the fallback for anything a
 /// catalog lacks). The rest are in tag order.
 pub static LANGUAGES: &[Language] = &[
-    language!("en", "English"),
-    language!("ar", "العربية", true),
-    language!("cs", "Čeština"),
-    language!("de", "Deutsch"),
-    language!("es", "Español"),
-    language!("fr", "Français"),
-    language!("hu", "Magyar"),
-    language!("it", "Italiano"),
-    language!("ja", "日本語"),
-    language!("ko", "한국어"),
-    language!("pl", "Polski"),
-    language!("pt-BR", "Português (Brasil)"),
-    language!("ru", "Русский"),
-    language!("tr", "Türkçe"),
-    language!("uk", "Українська"),
-    language!("zh-Hans", "简体中文"),
-    language!("zh-Hant", "繁體中文"),
+    language!("en", "English", "English"),
+    language!("ar", "العربية", "Arabic", true),
+    language!("cs", "Čeština", "Czech"),
+    language!("de", "Deutsch", "German"),
+    language!("es", "Español", "Spanish"),
+    language!("fr", "Français", "French"),
+    language!("hu", "Magyar", "Hungarian"),
+    language!("it", "Italiano", "Italian"),
+    language!("ja", "日本語", "Japanese"),
+    language!("ko", "한국어", "Korean"),
+    language!("pl", "Polski", "Polish"),
+    language!("pt-BR", "Português (Brasil)", "Portuguese (Brazil)"),
+    language!("ru", "Русский", "Russian"),
+    language!("tr", "Türkçe", "Turkish"),
+    language!("uk", "Українська", "Ukrainian"),
+    language!("zh-Hans", "简体中文", "Chinese (Simplified)"),
+    language!("zh-Hant", "繁體中文", "Chinese (Traditional)"),
 ];
+
+impl Language {
+    /// How the language picker names this language: its own name, then
+    /// its English name. Someone looking for their language finds it in
+    /// their own script, and a screen reader whose voice can't read that
+    /// script still says which language the entry is.
+    pub fn picker_label(&self) -> String {
+        if self.name == self.english {
+            self.name.to_string()
+        } else {
+            format!("{} - {}", self.name, self.english)
+        }
+    }
+}
 
 struct State {
     /// The user's languages, most preferred first.
@@ -448,7 +465,22 @@ mod tests {
     fn interface_language_follows_the_choice() {
         with_language("pt-PT", || assert_eq!(current().tag, "pt-BR"));
         with_language("zh-CN", || assert_eq!(current().tag, "zh-Hans"));
+        // Regions that write Traditional Chinese need real likely-subtags
+        // data to land on it, not on Simplified.
+        with_language("zh-TW", || assert_eq!(current().tag, "zh-Hant"));
+        with_language("zh-HK", || assert_eq!(current().tag, "zh-Hant"));
         with_language("nl", || assert_eq!(current().tag, "en"));
+    }
+
+    #[test]
+    fn the_picker_names_each_language_in_its_own_script_and_in_english() {
+        let label = |tag: &str| LANGUAGES.iter().find(|l| l.tag == tag).unwrap().picker_label();
+        assert_eq!(label("en"), "English");
+        assert_eq!(label("ja"), "日本語 - Japanese");
+        assert_eq!(label("pt-BR"), "Português (Brasil) - Portuguese (Brazil)");
+        for lang in LANGUAGES {
+            assert!(lang.english.is_ascii() && !lang.english.is_empty(), "{}", lang.tag);
+        }
     }
 
     #[test]

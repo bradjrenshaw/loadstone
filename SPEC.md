@@ -1201,6 +1201,17 @@ version than they understand (prompting for a manager update) and SHOULD accept 
 lower versions. Additive fields within a version are allowed; unknown fields MUST
 be ignored.
 
+Refusing must not strand the user:
+
+- A client's **own update** MUST NOT depend on reading a newer manifest in
+  full. To find its next build it reads only the release manifest's
+  `installers` list (and legacy `installer` block), one entry at a time, and
+  only the package file's `source`, whatever `manifestVersion` either file
+  declares. So those fields keep their meaning across versions.
+- A mod list leaves out a mod whose package file is newer than the client
+  understands, and says that some mods need a newer client rather than dropping
+  them silently.
+
 - **1** — the original format.
 - **2** — adds translated text (§18). Nothing else differs, so a file that
   translates nothing keeps version 1 and stays readable by older clients.

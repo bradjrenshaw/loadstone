@@ -209,8 +209,12 @@ gui-accounts-empty = No accounts. Use Sign in to add one.
 gui-rule-line = { $pattern } uses { $account }
 # Placeholder line when there are no account rules.
 gui-rules-empty = No rules.
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = Paste a { $site } token. It is checked with { $site }, then stored in the Windows Credential Manager.
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = Paste a { $site } token. It is checked with { $site }, then stored in the Windows Credential Manager.
+gui-add-token-prompt-macos = Paste a { $site } token. It is checked with { $site }, then stored in the macOS Keychain.
+gui-add-token-prompt-other = Paste a { $site } token. It is checked with { $site }, then stored in the system's credential store.
 gui-add-token-title = Add token
 gui-status-account-added = Added account { $account }.
 gui-token-not-added-title = Token not added
@@ -295,6 +299,9 @@ page-catalog-hidden-mods = { $count ->
     [one] { $count } mod not available for this computer is hidden.
    *[other] { $count } mods not available for this computer are hidden.
 }
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = Some mods need a newer version of Loadstone and are hidden. Update Loadstone to see them.
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Could not load registries: { $error }
 

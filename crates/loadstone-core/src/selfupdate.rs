@@ -40,8 +40,11 @@ fn this_platform() -> &'static str {
 /// no releases, no manifest, no `installer` block, unparsable versions —
 /// answers `None`: a launch-time check must never nag or error.
 pub fn check(source: &str, current_version: &str) -> Option<UpdateInfo> {
-    let manifest = crate::source::release_manifest(source, None, None).ok()?;
-    let installer = pick_installer(&manifest, this_platform())?;
+    // The raw file, not the versioned manifest parse: a release this build
+    // can't install (a newer manifestVersion) is the very release that
+    // carries the build that can, and the user was just told to update.
+    let bytes = crate::source::release_asset(source, None, None, "loadstone-release.json", |_| {}).ok()?;
+    let installer = offered_installer(&bytes, this_platform())?;
     let offered = normalize_version(&installer.loadstone_version).ok()?;
     let current = normalize_version(current_version).ok()?;
     let newer = semver::Version::parse(&offered).ok()?
@@ -55,6 +58,20 @@ pub fn check(source: &str, current_version: &str) -> Option<UpdateInfo> {
         sha256: installer.sha256,
         source: source.to_string(),
     })
+}
+
+/// This platform's build named in a release manifest's bytes. Only the
+/// `installers` list and the legacy `installer` block are read, each entry
+/// on its own, so nothing else in the file (its version, fields this build
+/// doesn't know, another platform's entry in a newer shape) can hide it.
+fn offered_installer(bytes: &[u8], platform: &str) -> Option<crate::types::InstallerInfo> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let read = |entry: &serde_json::Value| {
+        serde_json::from_value::<crate::types::InstallerInfo>(entry.clone()).ok().filter(|i| i.platform() == platform)
+    };
+    let listed = doc.get("installers").and_then(serde_json::Value::as_array).and_then(|all| all.iter().find_map(read));
+    listed.or_else(|| doc.get("installer").and_then(read))
 }
 
 /// This platform's build on a release: an `installers` entry for it, else
@@ -361,6 +378,34 @@ mod tests {
 
         cleanup_leftover(&exe);
         assert!(!tmp.path().join("tool.exe.old").exists());
+    }
+
+    #[test]
+    fn a_release_this_build_cannot_install_still_offers_its_successor() {
+        // Written for a far newer Loadstone: a version this build refuses,
+        // fields in shapes it doesn't know, and another platform's entry
+        // it can't read. The entry for this platform still is.
+        let doc = serde_json::json!({
+            "manifestVersion": 99,
+            "version": { "now": "an object" },
+            "install": "not a list of steps",
+            "installers": [
+                { "target": "some-new-shape" },
+                { "file": "Next.exe", "loadstoneVersion": "9.0.0", "sha256": "abc", "platform": "windows" },
+                { "file": "Next.dmg", "loadstoneVersion": "9.0.0", "sha256": "def", "platform": "macos" }
+            ]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert!(crate::source::parse_release_manifest(bytes.clone(), "test").is_err(), "the full parse refuses it");
+        assert_eq!(offered_installer(&bytes, "windows").unwrap().file, "Next.exe");
+        assert_eq!(offered_installer(&bytes, "macos").unwrap().file, "Next.dmg");
+        assert!(offered_installer(&bytes, "linux").is_none());
+
+        // The legacy block is the Windows exe, with or without a BOM.
+        let legacy = "\u{feff}{\"installer\":{\"file\":\"Old.exe\",\"loadstoneVersion\":\"1.0.0\",\"sha256\":\"x\"}}";
+        assert_eq!(offered_installer(legacy.as_bytes(), "windows").unwrap().file, "Old.exe");
+        assert!(offered_installer(legacy.as_bytes(), "macos").is_none());
+        assert!(offered_installer(b"not json", "windows").is_none());
     }
 
     fn plist(id: &str) -> String {

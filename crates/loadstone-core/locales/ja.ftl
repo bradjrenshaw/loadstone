@@ -206,8 +206,12 @@ gui-accounts-empty = アカウントがありません。「サインイン」�
 gui-rule-line = { $pattern } では { $account } を使用
 # Placeholder line when there are no account rules.
 gui-rules-empty = ルールがありません。
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = { $site } のトークンを貼り付けてください。トークンは { $site } で確認された後、Windows の資格情報マネージャーに保存されます。
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = { $site } のトークンを貼り付けてください。トークンは { $site } で確認された後、Windows の資格情報マネージャーに保存されます。
+gui-add-token-prompt-macos = { $site } のトークンを貼り付けてください。トークンは { $site } で確認された後、macOS のキーチェーンに保存されます。
+gui-add-token-prompt-other = { $site } のトークンを貼り付けてください。トークンは { $site } で確認された後、システムの資格情報ストアに保存されます。
 gui-add-token-title = トークンの追加
 gui-status-account-added = アカウント { $account } を追加しました。
 gui-token-not-added-title = トークンは追加されませんでした
@@ -283,6 +287,9 @@ page-catalog-tester-preview = { $name }（テスター向けプレビュー）
 page-catalog-no-registries = レジストリが設定されていません。インストール済みの MOD のみを表示しています。
 # Note above the mod list: mods that cannot run on this operating system or processor are left out.
 page-catalog-hidden-mods = このコンピューターで利用できない MOD { $count } 個を非表示にしています。
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = 一部の MOD には新しいバージョンの Loadstone が必要なため、非表示になっています。表示するには Loadstone を更新してください。
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = レジストリを読み込めませんでした: { $error }
 

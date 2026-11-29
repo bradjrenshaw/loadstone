@@ -209,8 +209,12 @@ gui-accounts-empty = Nenhuma conta. Use Entrar para adicionar uma.
 gui-rule-line = { $pattern } usa { $account }
 # Placeholder line when there are no account rules.
 gui-rules-empty = Nenhuma regra.
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = Cole um token do { $site }. Ele será verificado com o { $site } e, depois, guardado no Gerenciador de Credenciais do Windows.
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = Cole um token do { $site }. Ele será verificado com o { $site } e, depois, guardado no Gerenciador de Credenciais do Windows.
+gui-add-token-prompt-macos = Cole um token do { $site }. Ele será verificado com o { $site } e, depois, guardado nas Chaves do macOS.
+gui-add-token-prompt-other = Cole um token do { $site }. Ele será verificado com o { $site } e, depois, guardado no armazenamento de credenciais do sistema.
 gui-add-token-title = Adicionar token
 gui-status-account-added = Conta { $account } adicionada.
 gui-token-not-added-title = Token não adicionado
@@ -295,6 +299,9 @@ page-catalog-hidden-mods = { $count ->
     [one] { $count } mod indisponível para este computador está oculto.
    *[other] { $count } mods indisponíveis para este computador estão ocultos.
 }
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = Alguns mods precisam de uma versão mais recente do Loadstone e estão ocultos. Atualize o Loadstone para vê-los.
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Não foi possível carregar os registros: { $error }
 

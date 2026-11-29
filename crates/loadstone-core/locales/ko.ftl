@@ -206,8 +206,12 @@ gui-accounts-empty = 계정이 없습니다. 로그인을 사용해 계정을 �
 gui-rule-line = { $pattern }: { $account } 사용
 # Placeholder line when there are no account rules.
 gui-rules-empty = 규칙이 없습니다.
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = { $site } 토큰을 붙여 넣으세요. 토큰은 { $site }에서 확인한 후 Windows 자격 증명 관리자에 저장됩니다.
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = { $site } 토큰을 붙여 넣으세요. 토큰은 { $site }에서 확인한 후 Windows 자격 증명 관리자에 저장됩니다.
+gui-add-token-prompt-macos = { $site } 토큰을 붙여 넣으세요. 토큰은 { $site }에서 확인한 후 macOS 키체인에 저장됩니다.
+gui-add-token-prompt-other = { $site } 토큰을 붙여 넣으세요. 토큰은 { $site }에서 확인한 후 시스템 자격 증명 저장소에 저장됩니다.
 gui-add-token-title = 토큰 추가
 gui-status-account-added = { $account } 계정을 추가했습니다.
 gui-token-not-added-title = 토큰이 추가되지 않음
@@ -283,6 +287,9 @@ page-catalog-tester-preview = { $name }(테스터 미리 보기)
 page-catalog-no-registries = 구성된 레지스트리가 없습니다. 설치된 모드만 표시합니다.
 # Note above the mod list: mods that cannot run on this operating system or processor are left out.
 page-catalog-hidden-mods = 이 컴퓨터에서 사용할 수 없는 모드 { $count }개를 숨겼습니다.
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = 일부 모드는 최신 버전의 Loadstone이 필요하여 숨겨져 있습니다. 표시하려면 Loadstone을 업데이트하세요.
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = 레지스트리를 불러올 수 없습니다: { $error }
 

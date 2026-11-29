@@ -206,8 +206,12 @@ gui-accounts-empty = 没有帐户。请使用“登录”添加帐户。
 gui-rule-line = { $pattern } 使用 { $account }
 # Placeholder line when there are no account rules.
 gui-rules-empty = 没有规则。
-# $site is the site's name, for example GitHub.
-gui-add-token-prompt = 粘贴 { $site } 令牌。令牌将先由 { $site } 验证，然后存储在 Windows 凭据管理器中。
+# $site is the site's name, for example GitHub. One message per platform,
+# each naming where that system keeps passwords: the Windows Credential
+# Manager, the macOS Keychain, or (elsewhere) the system's credential store.
+gui-add-token-prompt-windows = 粘贴 { $site } 令牌。令牌将先由 { $site } 验证，然后存储在 Windows 凭据管理器中。
+gui-add-token-prompt-macos = 粘贴 { $site } 令牌。令牌将先由 { $site } 验证，然后存储在 macOS 钥匙串中。
+gui-add-token-prompt-other = 粘贴 { $site } 令牌。令牌将先由 { $site } 验证，然后存储在 系统凭据存储中。
 gui-add-token-title = 添加令牌
 gui-status-account-added = 已添加帐户 { $account }。
 gui-token-not-added-title = 令牌未添加
@@ -283,6 +287,9 @@ page-catalog-tester-preview = { $name }（测试人员预览）
 page-catalog-no-registries = 未配置模组源；仅显示已安装的模组。
 # Note above the mod list: mods that cannot run on this operating system or processor are left out.
 page-catalog-hidden-mods = 已隐藏 { $count } 个不适用于这台电脑的模组。
+# Note above the mod list: some mods were written for a newer Loadstone than
+# this one, so they are left out until Loadstone is updated.
+page-catalog-too-new-mods = 部分模组需要更新版本的 Loadstone，因此已隐藏。请更新 Loadstone 以查看这些模组。
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = 无法加载模组源：{ $error }
 

@@ -89,7 +89,8 @@ std::string ToStd(const wxString& s) {
 // a sentence by joining translated pieces; give the whole sentence an id.
 struct TArg {
     TArg(const char* name, const wxString& value) : name(name), value(value) {}
-    TArg(const char* name, const char* value) : name(name), value(value) {}
+    // Narrow text is UTF-8 here, never the ANSI code page.
+    TArg(const char* name, const char* value) : name(name), value(wxString::FromUTF8(value)) {}
     TArg(const char* name, const rust::String& value) : name(name), value(FromRust(value)) {}
     template <typename N, typename = std::enable_if_t<std::is_arithmetic_v<N>>>
     TArg(const char* name, N value)
@@ -107,6 +108,14 @@ wxString T(const char* id, std::initializer_list<TArg> args = {}) {
         rustArgs.push_back(loadstone::TrArg{a.name, ToStd(a.value), a.number});
     return FromRust(loadstone::tr(
         id, rust::Slice<const loadstone::TrArg>(rustArgs.data(), rustArgs.size())));
+}
+
+// A name from outside (a game's, a mod setting's) on its way into a
+// control's label. wxWidgets reads '&' in a label as a shortcut marker, so
+// "Sam & Max" would lose its '&' and gain a shortcut a screen reader then
+// announces. Escaped, it shows and reads as written.
+wxString Name(const wxString& text) {
+    return wxControl::EscapeMnemonics(text);
 }
 
 // wxWidgets draws some labels itself: the OK and Cancel buttons of its
@@ -264,7 +273,11 @@ enum class OpKind { Install, Update, ChangeOptions, Uninstall, Action, Launch };
 
 class LoadstoneFrame : public wxFrame {
 public:
-    LoadstoneFrame(loadstone::UiProfile profile, wxString coreVersion);
+    // `rebuiltOnPage` is set when this window replaces one after a language
+    // change: nullptr for a fresh start, else the mod page the old window
+    // was showing ("" for the mod list).
+    LoadstoneFrame(loadstone::UiProfile profile, wxString coreVersion,
+                   const wxString* rebuiltOnPage = nullptr);
     ~LoadstoneFrame() override { alive_->store(false); }
 
     // Called (on the GUI thread) by the operation callbacks.
@@ -467,7 +480,8 @@ private:
 
 // ---------------------------------------------------------------------------
 
-LoadstoneFrame::LoadstoneFrame(loadstone::UiProfile profile, wxString coreVersion)
+LoadstoneFrame::LoadstoneFrame(loadstone::UiProfile profile, wxString coreVersion,
+                               const wxString* rebuiltOnPage)
     : wxFrame(nullptr, wxID_ANY, FromRust(profile.title), wxDefaultPosition,
               wxSize(720, 560)),
       profile_(std::move(profile)),
@@ -502,9 +516,11 @@ LoadstoneFrame::LoadstoneFrame(loadstone::UiProfile profile, wxString coreVersio
     });
 
     // A previous self-update leaves the old exe beside us; tidy it, then
-    // quietly ask the update source whether a newer build exists.
+    // quietly ask the update source whether a newer build exists. A window
+    // rebuilt for a new language doesn't ask again: the user has already
+    // answered this session's offer.
     loadstone::cleanup_self_update();
-    StartSelfUpdateCheck();
+    if (!rebuiltOnPage) StartSelfUpdateCheck();
 
     if (singleMod_) {
         // The standalone-installer shape: straight to the one mod's page.
@@ -512,7 +528,13 @@ LoadstoneFrame::LoadstoneFrame(loadstone::UiProfile profile, wxString coreVersio
         OpenMod(FromRust(profile_.mod_id));
     } else {
         BuildCatalogPanel();
-        StartCatalogFetch();
+        // Rebuilt from a mod's page: back to that page. Its Back button
+        // loads the mod list.
+        if (rebuiltOnPage && !rebuiltOnPage->empty()) {
+            OpenMod(*rebuiltOnPage);
+        } else {
+            StartCatalogFetch();
+        }
     }
 }
 
@@ -754,7 +776,7 @@ void LoadstoneFrame::BuildModPage() {
         wxString listLabel =
             gameName.empty()
                 ? T("gui-copies-label")
-                : T("gui-copies-label-named", {{"game", gameName}});
+                : T("gui-copies-label-named", {{"game", Name(gameName)}});
         sizer->Add(new wxStaticText(pagePanel_, wxID_ANY, listLabel), 0,
                    wxLEFT | wxRIGHT | wxTOP, 8);
         copiesList_ = new wxListBox(pagePanel_, wxID_ANY);
@@ -818,7 +840,7 @@ void LoadstoneFrame::BuildDetail() {
     wxString gameName = FromRust(page.game_name);
     wxString dirLabelText =
         gameName.empty() ? T("gui-game-dir-label")
-                         : T("gui-game-dir-label-named", {{"game", gameName}});
+                         : T("gui-game-dir-label-named", {{"game", Name(gameName)}});
     auto* dirRow = new wxBoxSizer(wxHORIZONTAL);
     dirRow->Add(new wxStaticText(detailPanel_, wxID_ANY, dirLabelText), 0,
                 wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
@@ -1307,13 +1329,13 @@ void LoadstoneFrame::ShowSettingsDialog() {
         wxString describe = FromRust(s.description);
 
         if (kind == "boolean") {
-            row.check = new wxCheckBox(parent, wxID_ANY, label);
+            row.check = new wxCheckBox(parent, wxID_ANY, Name(label));
             row.check->SetValue(row.original == "true");
             AttachDescription(row.check, describe);
             into->Add(row.check, 0, wxALL, 6);
         } else if (kind == "choice") {
             auto* rowSizer = new wxBoxSizer(wxHORIZONTAL);
-            rowSizer->Add(new wxStaticText(parent, wxID_ANY, T("gui-setting-label", {{"label", label}})), 0,
+            rowSizer->Add(new wxStaticText(parent, wxID_ANY, T("gui-setting-label", {{"label", Name(label)}})), 0,
                           wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
             row.choice = new wxChoice(parent, wxID_ANY);
             int selected = 0;
@@ -1329,7 +1351,7 @@ void LoadstoneFrame::ShowSettingsDialog() {
             into->Add(rowSizer, 0, wxALL, 6);
         } else { // string / number
             auto* rowSizer = new wxBoxSizer(wxHORIZONTAL);
-            rowSizer->Add(new wxStaticText(parent, wxID_ANY, T("gui-setting-label", {{"label", label}})), 0,
+            rowSizer->Add(new wxStaticText(parent, wxID_ANY, T("gui-setting-label", {{"label", Name(label)}})), 0,
                           wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
             row.text = new wxTextCtrl(parent, wxID_ANY, row.original,
                                       wxDefaultPosition, wxSize(220, -1));
@@ -1466,12 +1488,13 @@ void LoadstoneFrame::ShowLoadstoneSettings() {
             return false;
         }
     };
-    bool languageChanged = false;
+    // The Language choice as the dialog opened, and as the user left it.
+    wxString languageAtOpen, languageWanted;
     for (const auto& g : globals) {
         wxString key = FromRust(g.id);
         if (FromRust(g.kind) == "choice") {
             auto* row = new wxBoxSizer(wxHORIZONTAL);
-            row->Add(new wxStaticText(&dlg, wxID_ANY, T("gui-setting-label", {{"label", g.label}})), 0,
+            row->Add(new wxStaticText(&dlg, wxID_ANY, T("gui-setting-label", {{"label", Name(FromRust(g.label))}})), 0,
                      wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
             auto* choice = new wxChoice(&dlg, wxID_ANY);
             std::vector<wxString> values;
@@ -1484,8 +1507,23 @@ void LoadstoneFrame::ShowLoadstoneSettings() {
             choice->SetName(FromRust(g.label));
             AttachDescription(choice, FromRust(g.description));
             int previous = choice->GetSelection();
-            choice->Bind(wxEVT_CHOICE, [choice, key, values, saveGlobal, previous,
-                                        &languageChanged](wxCommandEvent&) mutable {
+            if (key == "language") {
+                // A closed choice fires this on every arrow key. Saving and
+                // switching each language passed on the way would leave the
+                // rest of this dialog speaking whichever one was last
+                // passed, so the choice is applied when the dialog closes.
+                if (previous >= 0 && previous < static_cast<int>(values.size()))
+                    languageAtOpen = values[previous];
+                languageWanted = languageAtOpen;
+                choice->Bind(wxEVT_CHOICE, [choice, values, &languageWanted](wxCommandEvent&) {
+                    int i = choice->GetSelection();
+                    if (i >= 0 && i < static_cast<int>(values.size())) languageWanted = values[i];
+                });
+                row->Add(choice, 1);
+                sizer->Add(row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
+                continue;
+            }
+            choice->Bind(wxEVT_CHOICE, [choice, key, values, saveGlobal, previous](wxCommandEvent&) mutable {
                 int i = choice->GetSelection();
                 if (i < 0 || i >= static_cast<int>(values.size())) return;
                 if (!saveGlobal(key, values[i])) {
@@ -1493,14 +1531,13 @@ void LoadstoneFrame::ShowLoadstoneSettings() {
                     return;
                 }
                 previous = i;
-                if (key == "language") languageChanged = true;
             });
             row->Add(choice, 1);
             sizer->Add(row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
             continue;
         }
         if (FromRust(g.kind) != "boolean") continue;
-        auto* check = new wxCheckBox(&dlg, wxID_ANY, FromRust(g.label));
+        auto* check = new wxCheckBox(&dlg, wxID_ANY, Name(FromRust(g.label)));
         check->SetValue(FromRust(g.value) == "true");
         AttachDescription(check, FromRust(g.description));
         check->Bind(wxEVT_CHECKBOX, [check, key, saveGlobal](wxCommandEvent&) {
@@ -1596,8 +1633,18 @@ void LoadstoneFrame::ShowLoadstoneSettings() {
     tokenBtn->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
         auto providers = loadstone::sign_in_providers();
         if (providers.empty()) return;
+        // Tokens go to the platform's own store (the keyring crate's native
+        // one; see crates/loadstone-core/src/secrets.rs), and the prompt
+        // names it, so there is one message per platform.
+#if defined(__WXMSW__)
+        const char* promptId = "gui-add-token-prompt-windows";
+#elif defined(__WXOSX__)
+        const char* promptId = "gui-add-token-prompt-macos";
+#else
+        const char* promptId = "gui-add-token-prompt-other";
+#endif
         wxPasswordEntryDialog ask(&dlg,
-                                  T("gui-add-token-prompt", {{"site", providers[0].label}}),
+                                  T(promptId, {{"site", providers[0].label}}),
                                   T("gui-add-token-title"));
         if (ask.ShowModal() != wxID_OK || ask.GetValue().Trim().empty()) return;
         try {
@@ -1684,9 +1731,10 @@ void LoadstoneFrame::ShowLoadstoneSettings() {
     dlg.CentreOnParent();
     accountList->SetFocus();
     dlg.ShowModal();
-    // A new language: rebuild the window in it (every label was made in
-    // the old one). Deferred so this dialog's frame is gone first.
-    if (languageChanged) {
+    // A new language: save it, then rebuild the window in it (every label
+    // was made in the old one). Deferred so this dialog's frame is gone
+    // first.
+    if (languageWanted != languageAtOpen && saveGlobal("language", languageWanted)) {
         CallAfter([this] { Rebuild(); });
         return;
     }
@@ -1701,7 +1749,8 @@ void LoadstoneFrame::Rebuild() {
         profile = loadstone::ui_profile(kEmbeddedProfile);
     } catch (const std::exception&) {
     }
-    auto* fresh = new LoadstoneFrame(std::move(profile), coreVersion_);
+    const wxString page = pagePanel_ ? pageModId_ : wxString();
+    auto* fresh = new LoadstoneFrame(std::move(profile), coreVersion_, &page);
     fresh->SetSize(GetRect());
     if (IsMaximized()) fresh->Maximize();
     fresh->Show(true);

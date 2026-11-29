@@ -263,9 +263,13 @@ pub fn apply_ops(file: &Path, create_if_missing: bool, ops: &[IniOp]) -> Result<
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let tmp = file.with_extension("loadstone-tmp");
-    std::fs::write(&tmp, &bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-    std::fs::rename(&tmp, file).with_context(|| format!("failed to replace {}", file.display()))?;
-    Ok(true)
+    let result = std::fs::write(&tmp, &bytes)
+        .with_context(|| format!("failed to write {}", tmp.display()))
+        .and_then(|()| std::fs::rename(&tmp, file).with_context(|| format!("failed to replace {}", file.display())));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp); // no half-written temp file left behind
+    }
+    result.map(|()| true)
 }
 
 #[cfg(test)]

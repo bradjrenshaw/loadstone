@@ -15,6 +15,7 @@ pub mod engine;
 pub mod fetch;
 pub mod i18n;
 pub mod ini;
+pub mod journal;
 pub mod jsonedit;
 pub mod macho;
 pub mod ops;

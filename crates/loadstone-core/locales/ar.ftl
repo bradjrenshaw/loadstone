@@ -466,7 +466,11 @@ engine-removing-previous = { $count ->
 engine-warning = تحذير: { $message }
 # { $error } is a system error message.
 engine-warning-record-originals = تحذير: تعذّر تسجيل الملفات الأصلية التي لا يزال يجب استعادتها: { $error }
-engine-install-failed-rolling-back = فشل التثبيت؛ جارٍ إزالة الملفات التي كُتبت حتى الآن.
+engine-install-failed-rolling-back = فشل التثبيت؛ جارٍ إعادة كل الملفات إلى ما كانت عليه.
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = لم يكتمل تثبيت سابق لهذا التعديل؛ جارٍ إعادة الملفات التي غيّرها.
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = تعذّرت إعادة بعض الملفات إلى ما كانت عليه؛ أغلق اللعبة وأعد المحاولة.
 # Summary shown when an install or update finishes.
 engine-installed = تم تثبيت { $name } { $version }.
 # The user answered no to the release notes or development build question.

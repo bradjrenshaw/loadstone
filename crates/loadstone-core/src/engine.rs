@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 
 use crate::archive;
 use crate::context::{resolve_steps, InstallContext};
+use crate::journal::Journal;
 use crate::jsonedit;
 use crate::release::sha256_bytes;
 use crate::t;
@@ -155,124 +156,25 @@ pub fn install(
         artifacts.named.insert(id, plan.artifact);
     }
 
-    // 2. An older version's tracked files go first, so updates never leave
-    //    stale files behind.
-    let prior = store.load(&plan.game_id, &plan.manifest.id, &ctx.game_dir)?;
-    let prior_dependents = prior.as_ref().map(|p| p.dependents.clone()).unwrap_or_default();
-    if let Some(prior) = &prior {
-        refuse_links_over(&prior.files, &prior.roots)?;
-        refuse_links_over(&original_paths(prior), &prior.roots)?;
-        ui.log(&t!("engine-removing-previous", version = &prior.version, count = prior.files.len()));
-        let errors = remove_tracked_files(&prior.files, &roots_of(ctx));
-        for e in &errors {
-            ui.log(&t!("engine-warning", message = e));
-        }
-        // The previous version's replaced game files go back to their
-        // originals; this version keeps them afresh below.
-        restore_originals(store, prior, ui)?;
-        store.remove(&plan.game_id, &plan.manifest.id, &ctx.game_dir)?;
-    }
-
-    // 2b. Files a pre-manager installer left behind. Run on every install,
-    //     not just the first managed one, so installs made before the
-    //     manager honoured cleanupLegacy get cleaned on their next update.
-    let cleanup_legacy_paths = plan
-        .cleanup_legacy
-        .iter()
-        .map(|raw| ctx.resolve_path(raw))
-        .collect::<Result<Vec<_>>>()?;
-    remove_legacy_paths(store, ctx, &plan.game_id, &plan.manifest.id, &cleanup_legacy_paths, ui);
-
-    // 3. Keep the originals of game files this package replaces, run the
-    //    steps tracking every write, and roll everything back on failure.
-    let backup_roots = backup_roots(store, &roots_of(ctx));
-    let backup_dir = store.originals_dir(&plan.game_id, &plan.manifest.id, &ctx.game_dir);
-    let pending = crate::originals::back_up(ctx, plan.preserve, &backup_dir, ui)?;
-    let mut written: Vec<PathBuf> = Vec::new();
-    let mut new_settings: Option<PathBuf> = None;
-    // Everything from the steps to the saved state either completes or is
-    // rolled back as one: until the state is on disk, nothing would undo
-    // the steps' writes later, and every backup must still be in place.
-    let outcome = (|| -> Result<(InstalledState, crate::originals::Settled)> {
-        run_steps_inner(
-            ctx,
-            plan.install_steps,
-            &artifacts,
-            plan.keep_existing,
-            plan.strip_top_level,
-            &mut written,
-            ui,
-        )?;
-        let mut settled = crate::originals::settle(&pending, &written)?;
-
-        // 3b. Settings: freeze the schema; on a fresh install (or a missing
-        //     storage file) materialize values, prompting for promptOnInstall
-        //     booleans. An existing file is the user's — leave it alone.
-        let settings_file = match plan.settings {
-            Some(settings) => {
-                let path = ctx.resolve_path(&settings.storage.file)?;
-                if !path.exists() {
-                    new_settings = Some(path.clone());
-                    initialize_settings(ctx, settings, prior.is_none(), &path, ui)?;
-                }
-                Some(path)
-            }
-            None => None,
-        };
-
-        // 4. Record state, with uninstall data pre-resolved so removal never
-        //    needs manifests or token resolution again.
-        let state = InstalledState {
-            id: plan.manifest.id.clone(),
-            kind: match plan.manifest.kind {
-                Kind::Tool => "tool",
-                Kind::Library => "library",
-                _ => "mod",
-            }
-            .to_string(),
-            version: plan.version.clone(),
-            channel: plan.channel.clone(),
-            game: plan.game_id.clone(),
-            files: std::mem::take(&mut settled.files),
-            originals: std::mem::take(&mut settled.originals),
-            uninstall_steps: resolve_steps(ctx, plan.uninstall_steps)?,
-            user_data_paths: plan
-                .user_data_decl
-                .iter()
-                .map(|raw| ctx.resolve_path(raw))
-                .collect::<Result<Vec<_>>>()?,
-            cleanup_legacy_paths,
-            dependencies: plan.manifest.dependencies.iter().map(|d| d.id.clone()).collect(),
-            dependents: match &plan.dependent_of {
-                Some(d) => {
-                    let mut deps = prior_dependents;
-                    if !deps.contains(d) {
-                        deps.push(d.clone());
-                    }
-                    deps
-                }
-                None => prior_dependents,
-            },
-            roots: roots_of(ctx),
-            game_dir: ctx.game_dir.clone(),
-            user_data: ctx.user_data.clone(),
-            distribution: ctx.distribution.clone(),
-            game_paths: ctx.game_paths.clone(),
-            settings: plan.settings.cloned(),
-            settings_file,
-            actions: plan.actions.to_vec(),
-            launch: plan.launch.to_vec(),
-            steam_app_id: ctx.steam_app_id.clone(),
-            options: ctx.options.clone(),
-        };
-        store.save(&state)?;
-        Ok((state, settled))
-    })();
-    match outcome {
+    // 2. Finish an earlier install of this package here that never
+    //    completed (Loadstone closed mid-install, or a roll back the game
+    //    blocked), then keep everything this one changes until it succeeds.
+    let journal_dir = store.journal_dir(&plan.game_id, &plan.manifest.id, &ctx.game_dir);
+    let journal_stop = journal_stop(store);
+    recover_unfinished(&journal_dir, &journal_stop, ui)?;
+    let mut journal = Journal::begin(&journal_dir)?;
+    // An install whose journal can't be closed is not finished: left open,
+    // the journal would be rolled back over it by the next install or
+    // uninstall. So it goes back now, like any other failure.
+    let installed = install_journaled(store, ctx, plan, &artifacts, &mut journal, ui).and_then(|done| {
+        journal.commit(&journal_stop)?;
+        Ok(done)
+    });
+    match installed {
         Ok((mut state, settled)) => {
             // An adopted original that can't go back yet joins the record,
             // so the next update or uninstall puts it back.
-            let deferred = settled.finish(&backup_roots, ui);
+            let deferred = settled.finish(&backup_roots(store, &roots_of(ctx)), ui);
             if !deferred.is_empty() {
                 state.originals.extend(deferred);
                 if let Err(e) = store.save(&state) {
@@ -282,17 +184,157 @@ pub fn install(
             Ok(state)
         }
         Err(e) => {
+            // Every folder goes back as it was: the files this install
+            // wrote go, and the ones it replaced or deleted (the previous
+            // version, a copy placed without Loadstone, kept originals, the
+            // install record) come back.
             ui.log(&t!("engine-install-failed-rolling-back"));
-            let _ = remove_tracked_files(&written, &roots_of(ctx));
-            if let Some(path) = new_settings {
-                let _ = std::fs::remove_file(path);
+            match journal.roll_back(&journal_stop) {
+                Ok(()) => Err(e),
+                Err(undo) => Err(anyhow!("{e:#}\n{undo:#}")),
             }
-            crate::originals::roll_back(&pending, &written, &backup_roots);
-            // A save that failed partway must not leave a half-written record.
-            let _ = store.remove(&plan.game_id, &plan.manifest.id, &ctx.game_dir);
-            Err(e)
         }
     }
+}
+
+/// Everything an install changes on disk, each change kept in `journal`
+/// first so a failure anywhere here can be undone whole.
+fn install_journaled(
+    store: &StateStore,
+    ctx: &mut InstallContext,
+    plan: &InstallPlan,
+    artifacts: &Artifacts,
+    journal: &mut Journal,
+    ui: &mut dyn EngineUi,
+) -> Result<(InstalledState, crate::originals::Settled)> {
+    // The install record is replaced or created below; a failure puts the
+    // previous one back.
+    journal.before_write(&store.record_path(&plan.game_id, &plan.manifest.id, &ctx.game_dir))?;
+
+    // 3. An older version's tracked files go first, so updates never leave
+    //    stale files behind.
+    let prior = store.load(&plan.game_id, &plan.manifest.id, &ctx.game_dir)?;
+    let prior_dependents = prior.as_ref().map(|p| p.dependents.clone()).unwrap_or_default();
+    if let Some(prior) = &prior {
+        refuse_links_over(&prior.files, &prior.roots)?;
+        refuse_links_over(&original_paths(prior), &prior.roots)?;
+        ui.log(&t!("engine-removing-previous", version = &prior.version, count = prior.files.len()));
+        let errors = journal.remove_files(&prior.files, &roots_of(ctx))?;
+        for e in &errors {
+            ui.log(&t!("engine-warning", message = e));
+        }
+        // The previous version's replaced game files go back to their
+        // originals; this version keeps them afresh below.
+        restore_originals(store, prior, journal, ui)?;
+        // The previous record stays until the new one replaces it below:
+        // if Loadstone is closed before then, the mod still shows as
+        // installed, and updating or uninstalling it finishes the journal.
+    }
+
+    // 3b. Files a pre-manager installer left behind. Run on every install,
+    //     not just the first managed one, so installs made before the
+    //     manager honoured cleanupLegacy get cleaned on their next update.
+    let cleanup_legacy_paths = plan
+        .cleanup_legacy
+        .iter()
+        .map(|raw| ctx.resolve_path(raw))
+        .collect::<Result<Vec<_>>>()?;
+    remove_legacy_paths(store, ctx, &plan.game_id, &plan.manifest.id, &cleanup_legacy_paths, journal, ui);
+
+    // 4. Keep the originals of game files this package replaces and run the
+    //    steps, tracking every write.
+    let backup_dir = store.originals_dir(&plan.game_id, &plan.manifest.id, &ctx.game_dir);
+    let pending = crate::originals::back_up(ctx, plan.preserve, &backup_dir, journal, ui)?;
+    let mut written = Vec::new();
+    run_steps_inner(
+        ctx,
+        plan.install_steps,
+        artifacts,
+        plan.keep_existing,
+        plan.strip_top_level,
+        &mut written,
+        journal,
+        ui,
+    )?;
+    let mut settled = crate::originals::settle(&pending, &written)?;
+
+    // 4b. Settings: freeze the schema; on a fresh install (or a missing
+    //     storage file) materialize values, prompting for promptOnInstall
+    //     booleans. An existing file is the user's — leave it alone.
+    let settings_file = match plan.settings {
+        Some(settings) => {
+            let path = ctx.resolve_path(&settings.storage.file)?;
+            if !path.exists() {
+                initialize_settings(ctx, settings, prior.is_none(), &path, journal, ui)?;
+            }
+            Some(path)
+        }
+        None => None,
+    };
+
+    // 5. Record state, with uninstall data pre-resolved so removal never
+    //    needs manifests or token resolution again.
+    let state = InstalledState {
+        id: plan.manifest.id.clone(),
+        kind: match plan.manifest.kind {
+            Kind::Tool => "tool",
+            Kind::Library => "library",
+            _ => "mod",
+        }
+        .to_string(),
+        version: plan.version.clone(),
+        channel: plan.channel.clone(),
+        game: plan.game_id.clone(),
+        files: std::mem::take(&mut settled.files),
+        originals: std::mem::take(&mut settled.originals),
+        uninstall_steps: resolve_steps(ctx, plan.uninstall_steps)?,
+        user_data_paths: plan
+            .user_data_decl
+            .iter()
+            .map(|raw| ctx.resolve_path(raw))
+            .collect::<Result<Vec<_>>>()?,
+        cleanup_legacy_paths,
+        dependencies: plan.manifest.dependencies.iter().map(|d| d.id.clone()).collect(),
+        dependents: match &plan.dependent_of {
+            Some(d) => {
+                let mut deps = prior_dependents;
+                if !deps.contains(d) {
+                    deps.push(d.clone());
+                }
+                deps
+            }
+            None => prior_dependents,
+        },
+        roots: roots_of(ctx),
+        game_dir: ctx.game_dir.clone(),
+        user_data: ctx.user_data.clone(),
+        distribution: ctx.distribution.clone(),
+        game_paths: ctx.game_paths.clone(),
+        settings: plan.settings.cloned(),
+        settings_file,
+        actions: plan.actions.to_vec(),
+        launch: plan.launch.to_vec(),
+        steam_app_id: ctx.steam_app_id.clone(),
+        options: ctx.options.clone(),
+    };
+    store.save(&state)?;
+    Ok((state, settled))
+}
+
+/// Where emptied journal folders stop being pruned: the folder holding the
+/// journals goes too once nothing is in it.
+fn journal_stop(store: &StateStore) -> PathBuf {
+    let base = store.journal_base();
+    base.parent().map(PathBuf::from).unwrap_or(base)
+}
+
+/// Roll back a journal an earlier operation on this package left behind,
+/// saying so first. Fails when something still can't be put back.
+fn recover_unfinished(dir: &std::path::Path, stop: &std::path::Path, ui: &mut dyn EngineUi) -> Result<bool> {
+    if Journal::is_pending(dir) {
+        ui.log(&t!("engine-unfinished-install"));
+    }
+    Journal::recover(dir, stop)
 }
 
 /// Settle the value of every declared install option (SPEC 11.1): an
@@ -367,6 +409,7 @@ fn initialize_settings(
     settings: &crate::types::Settings,
     fresh: bool,
     path: &PathBuf,
+    journal: &mut Journal,
     ui: &mut dyn EngineUi,
 ) -> Result<()> {
     use crate::types::SettingType;
@@ -388,9 +431,7 @@ fn initialize_settings(
         values.insert(entry.id.clone(), value);
     }
     ctx.check_write_allowed(path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    journal.before_write(path)?;
     std::fs::write(path, serde_json::to_string_pretty(&serde_json::Value::Object(values))?)
         .with_context(|| format!("failed to write {}", path.display()))?;
     ui.log(&t!("engine-settings-written", path = path.display().to_string()));
@@ -497,6 +538,7 @@ fn remove_legacy_paths(
     game_id: &str,
     self_id: &str,
     paths: &[PathBuf],
+    journal: &mut Journal,
     ui: &mut dyn EngineUi,
 ) {
     if paths.is_empty() {
@@ -528,17 +570,13 @@ fn remove_legacy_paths(
             ui.log(&t!("engine-legacy-shared", path = path.display().to_string()));
             continue;
         }
-        let result = if meta.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        };
+        let result = if meta.is_dir() { journal.remove_tree(path) } else { journal.remove_file(path) };
         match result {
             Ok(()) => ui.log(&t!("engine-legacy-removed", path = path.display().to_string())),
             Err(e) => ui.log(&t!(
                 "engine-legacy-remove-failed",
                 path = path.display().to_string(),
-                error = e.to_string()
+                error = format!("{e:#}")
             )),
         }
     }
@@ -555,11 +593,16 @@ fn backup_roots(store: &StateStore, roots: &[PathBuf]) -> Vec<PathBuf> {
 /// Put back a recorded install's replaced game files. When some can't be,
 /// the record is kept holding just those (its files are already gone), so
 /// a retry can finish the job, and the error says which.
-fn restore_originals(store: &StateStore, state: &InstalledState, ui: &mut dyn EngineUi) -> Result<()> {
+fn restore_originals(
+    store: &StateStore,
+    state: &InstalledState,
+    journal: &mut Journal,
+    ui: &mut dyn EngineUi,
+) -> Result<()> {
     if state.originals.is_empty() {
         return Ok(());
     }
-    let failed = crate::originals::restore(&state.originals, &backup_roots(store, &state.roots), ui);
+    let failed = crate::originals::restore(&state.originals, &backup_roots(store, &state.roots), journal, ui);
     if failed.is_empty() {
         return Ok(());
     }
@@ -587,9 +630,12 @@ pub fn run_steps(
     written: &mut Vec<PathBuf>,
     ui: &mut dyn EngineUi,
 ) -> Result<()> {
-    run_steps_inner(ctx, steps, artifacts, keep_existing, false, written, ui)
+    run_steps_inner(ctx, steps, artifacts, keep_existing, false, written, &mut Journal::untracked(), ui)
 }
 
+/// `journal` keeps what each step replaces or deletes, so a failed install
+/// can put it back (SPEC 10); other step lists pass an untracked one.
+#[allow(clippy::too_many_arguments)]
 fn run_steps_inner(
     ctx: &mut InstallContext,
     steps: &[Step],
@@ -597,6 +643,7 @@ fn run_steps_inner(
     keep_existing: bool,
     strip_top_level: bool,
     written: &mut Vec<PathBuf>,
+    journal: &mut Journal,
     ui: &mut dyn EngineUi,
 ) -> Result<()> {
     'steps: for step in steps {
@@ -636,13 +683,18 @@ fn run_steps_inner(
             Step::ExtractArchive { routes, artifact, .. } => {
                 let data = artifacts.get(artifact.as_deref())?;
                 ui.log(&t!("engine-extracting"));
-                let outcome =
-                    archive::extract_routed(ctx, data, routes, keep_existing, strip_top_level)?;
-                ui.log(&t!("engine-placed-files", count = outcome.written.len()));
+                let mut outcome = archive::ExtractOutcome::default();
+                let result =
+                    archive::extract_into(ctx, data, routes, keep_existing, strip_top_level, journal, &mut outcome);
+                // Tracked even when an entry failed, so what was placed
+                // before it is not forgotten.
+                let placed = outcome.written.len();
+                written.append(&mut outcome.written);
+                result?;
+                ui.log(&t!("engine-placed-files", count = placed));
                 for kept in &outcome.kept_existing {
                     ui.log(&t!("engine-kept-existing", path = kept.display().to_string()));
                 }
-                written.extend(outcome.written);
             }
             Step::CopyFiles { from, to, .. } => {
                 let sources = ctx.glob_matches(from)?;
@@ -658,21 +710,23 @@ fn run_steps_inner(
                         ctx.resolve_path(to)?
                     };
                     ctx.check_write_allowed(&dest)?;
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)?;
+                    let existed = std::fs::symlink_metadata(&dest).is_ok();
+                    journal.before_write(&dest)?;
+                    let copied = std::fs::copy(&src, &dest);
+                    // A file this copy created is tracked even when it was
+                    // cut short. One already there that could not be
+                    // replaced is not the package's to remove later.
+                    if copied.is_ok() || !existed {
+                        written.push(dest.clone());
                     }
-                    std::fs::copy(&src, &dest).with_context(|| {
-                        format!("failed to copy {} to {}", src.display(), dest.display())
-                    })?;
-                    written.push(dest);
+                    copied.with_context(|| format!("failed to copy {} to {}", src.display(), dest.display()))?;
                 }
             }
             Step::EnsureDirs { paths, .. } => {
                 for raw in paths {
                     let dir = ctx.resolve_path(raw)?;
                     ctx.check_write_allowed(&dir)?;
-                    std::fs::create_dir_all(&dir)
-                        .with_context(|| format!("failed to create {}", dir.display()))?;
+                    journal.create_dirs(&dir)?;
                 }
             }
             Step::EditJson { file, create_if_missing, ops, .. } => {
@@ -682,6 +736,7 @@ fn run_steps_inner(
                     if *create_if_missing && !has_wildcard {
                         let path = ctx.resolve_path(file)?;
                         ctx.check_write_allowed(&path)?;
+                        journal.before_write(&path)?;
                         jsonedit::apply_ops(&path, true, ops)?;
                         ui.log(&t!("engine-file-created", path = path.display().to_string()));
                     } else {
@@ -690,6 +745,7 @@ fn run_steps_inner(
                 } else {
                     for path in matches {
                         ctx.check_write_allowed(&path)?;
+                        journal.before_write(&path)?;
                         jsonedit::apply_ops(&path, *create_if_missing, ops)?;
                         ui.log(&t!("engine-file-updated", path = path.display().to_string()));
                     }
@@ -707,6 +763,7 @@ fn run_steps_inner(
                 }
                 for path in matches {
                     ctx.check_write_allowed(&path)?;
+                    journal.before_write(&path)?;
                     if crate::ini::apply_ops(&path, *create_if_missing, ops)? {
                         ui.log(&t!("engine-file-updated", path = path.display().to_string()));
                     }
@@ -725,12 +782,12 @@ fn run_steps_inner(
                     }
                 }
                 let roots = roots_of(ctx);
-                for e in remove_tracked_files(&files, &roots) {
+                for e in journal.remove_files(&files, &roots)? {
                     ui.log(&t!("engine-warning", message = e));
                 }
                 // A matched directory goes too once it is empty (a loader's
                 // bare folder an archive created but no file filled).
-                crate::track::prune_empty_dirs(dirs, &roots);
+                journal.prune_empty_dirs(dirs, &roots);
             }
             Step::PickDirectory { id, prompt, suggest, .. } => {
                 match ui.pick_directory(id, prompt.get(), suggest.as_deref()) {
@@ -779,7 +836,7 @@ fn run_steps_inner(
                 // The thin inputs were only ever intermediates: drop them
                 // and their tracking either way.
                 for p in &input_paths {
-                    let _ = std::fs::remove_file(p);
+                    let _ = journal.remove_file(p);
                     written.retain(|w| w != p);
                 }
                 // A tool's keep-newer policy applies to the merged output
@@ -789,6 +846,7 @@ fn run_steps_inner(
                 if keep_existing && dest.exists() && !written.contains(&dest) {
                     ui.log(&t!("engine-kept-existing", path = dest.display().to_string()));
                 } else {
+                    journal.before_write(&dest)?;
                     std::fs::write(&dest, &fat)
                         .with_context(|| format!("failed to write {}", dest.display()))?;
                     written.push(dest.clone());
@@ -891,6 +949,21 @@ pub fn uninstall(
     purge_user_data: Option<bool>,
     ui: &mut dyn EngineUi,
 ) -> Result<()> {
+    // An install of this package that never finished goes back first; the
+    // record it leaves is the one to uninstall.
+    let journal_dir = store.journal_dir(&state.game, &state.id, &state.game_dir);
+    let recovered;
+    let state = if recover_unfinished(&journal_dir, &journal_stop(store), ui)? {
+        match store.load(&state.game, &state.id, &state.game_dir)? {
+            Some(s) => {
+                recovered = s;
+                &recovered
+            }
+            None => return Ok(()),
+        }
+    } else {
+        state
+    };
     if state.kind == "tool" && !state.dependents.is_empty() {
         bail!("{}", t!("engine-still-needed", id = &state.id, dependents = state.dependents.join(", ")));
     }
@@ -902,11 +975,12 @@ pub fn uninstall(
     for e in &errors {
         ui.log(&t!("engine-warning", message = e));
     }
-    restore_originals(store, state, ui)?;
+    restore_originals(store, state, &mut Journal::untracked(), ui)?;
 
     if !state.cleanup_legacy_paths.is_empty() {
         let ctx = context_from_state(state);
-        remove_legacy_paths(store, &ctx, &state.game, &state.id, &state.cleanup_legacy_paths, ui);
+        let paths = &state.cleanup_legacy_paths;
+        remove_legacy_paths(store, &ctx, &state.game, &state.id, paths, &mut Journal::untracked(), ui);
     }
 
     if !state.uninstall_steps.is_empty() {

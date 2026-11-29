@@ -446,7 +446,11 @@ engine-removing-previous = { $count ->
 engine-warning = Aviso: { $message }
 # { $error } is a system error message.
 engine-warning-record-originals = Aviso: não foi possível registrar os originais que ainda precisam ser restaurados: { $error }
-engine-install-failed-rolling-back = A instalação falhou; removendo os arquivos gravados até agora.
+engine-install-failed-rolling-back = A instalação falhou; devolvendo todos os arquivos ao estado anterior.
+# Logged before an install or uninstall finishes undoing an install that stopped partway (Loadstone was closed, or a file could not be put back).
+engine-unfinished-install = Uma instalação anterior deste mod não terminou; restaurando os arquivos que ela alterou.
+# An error after the reason an install failed; the files and system errors follow on separate lines.
+engine-rollback-incomplete = Não foi possível devolver alguns arquivos ao estado anterior; feche o jogo e tente novamente.
 # Summary shown when an install or update finishes.
 engine-installed = { $name } { $version } instalado.
 # The user answered no to the release notes or development build question.

@@ -207,7 +207,9 @@ at startup (first match wins):
   innermost first. Remote registries are fetched as repo zipballs (no API
   rate limits), only their `loadstone-packages/*.json` files are kept, and a
   cached copy under the local data directory serves as offline fallback.
-  Link files are followed one level, honoring their `packages` allowlists.
+  Link files are followed, into linked registries too (up to eight links
+  deep), and a link's `packages` allowlist limits everything reached through
+  it.
 - To build a branded installer: `LOADSTONE_EMBED_PROFILE=path\to\profile.json
   cargo build --release` — the profile bakes into the exe, which the mod
   developer then signs as their own artifact. Everyone chooses their slice:

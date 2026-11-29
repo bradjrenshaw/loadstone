@@ -153,7 +153,9 @@ impl RegistryFetcher for HttpFetcher {
     /// missing or unparsable falls back to the zipball path, so repos
     /// that ignore the naming convention still resolve. So does a link
     /// file under an allowlisted id: the source is a registry of links,
-    /// whose game packages and further links the chain needs whole.
+    /// whose game packages and further links the chain needs whole. A link
+    /// file that is only referenced (a dependency the repo links to) is
+    /// kept like any other file and followed from the cached copy.
     fn fetch_packages(&mut self, source: &str, wanted: &[String]) -> Result<PathBuf> {
         if !source::is_remote(source)
             || wanted.is_empty()
@@ -194,9 +196,10 @@ impl RegistryFetcher for HttpFetcher {
                 }
                 continue;
             };
-            // A link file: the source is a registry of links, which is
-            // fetched whole so its own game packages come along.
-            if doc.get("kind").and_then(serde_json::Value::as_str) == Some("link") {
+            // A link file under an allowlisted id: the source is a registry
+            // of links, which is fetched whole so its own game packages
+            // come along.
+            if required && doc.get("kind").and_then(serde_json::Value::as_str) == Some("link") {
                 complete = false;
                 break;
             }
@@ -298,8 +301,8 @@ pub struct Resolver<'a> {
     /// their package files are written for a newer Loadstone (SPEC 17). A
     /// frontend shows them as unavailable until Loadstone is updated.
     pub too_new: Vec<TooNew>,
-    /// Linked sources fetched so far, so a source reached by several links
-    /// is fetched once per resolver.
+    /// Sources fetched so far, the configured registries included, so a
+    /// source reached by several links is fetched once per resolver.
     pub(crate) fetched: std::collections::BTreeMap<String, Fetched>,
 }
 
@@ -310,6 +313,9 @@ pub(crate) enum Fetched {
     Full(PathBuf),
     /// Only these packages and the files they reference.
     Partial(Vec<String>, PathBuf),
+    /// It could not be fetched; not tried again by this resolver, so a
+    /// dead link costs its wait once however many links lead to it.
+    Failed,
 }
 
 /// A mod whose package file is written for a newer Loadstone. Only what
@@ -380,9 +386,10 @@ struct Frame {
     allow: Option<Vec<String>>,
     /// Reached through a tester-only link somewhere on the way (SPEC 2.3).
     testers: bool,
-    /// The testers file covering the packages found here: that of the
-    /// registry holding the link that led here, or failing that the
-    /// nearest one further out (SPEC 2.3). A configured registry's own.
+    /// The testers file covering the packages found here (SPEC 2.3): a
+    /// registry's own, where a registry is one the user configured or one
+    /// that holds links; otherwise that of the registry holding the link
+    /// that led here, or failing that the nearest one further out.
     lister: Option<crate::testers::TestersFile>,
     /// One of the configured registries, not a link target.
     configured: bool,
@@ -452,6 +459,11 @@ impl<'a> Resolver<'a> {
         for source in sources {
             let dir = resolver.fetcher.fetch(source)?;
             let src = source::is_remote(source).then(|| source.clone());
+            // A link that leads back to a configured registry reuses this
+            // copy; fetching part of it again would replace its cache.
+            if let Some(src) = &src {
+                resolver.fetched.insert(src.clone(), Fetched::Full(dir.clone()));
+            }
             scopes.push(Scope { dir, source: src, via: Vec::new() });
         }
         resolver.scopes = scopes;
@@ -469,6 +481,7 @@ impl<'a> Resolver<'a> {
     /// since both share one cache directory.
     fn fetch_link(&mut self, source: &str, wanted: Option<&[String]>) -> Result<PathBuf> {
         let full = match (self.fetched.get(source), wanted) {
+            (Some(Fetched::Failed), _) => bail!("{source} could not be fetched"),
             (Some(Fetched::Full(dir)), _) => return Ok(dir.clone()),
             (Some(Fetched::Partial(had, dir)), Some(wanted)) if wanted.iter().all(|id| had.contains(id)) => {
                 return Ok(dir.clone())
@@ -476,19 +489,23 @@ impl<'a> Resolver<'a> {
             (Some(Fetched::Partial(..)), _) | (None, None) => true,
             (None, Some(_)) => false,
         };
-        let dir = match wanted {
-            Some(wanted) if !full => {
-                let dir = self.fetcher.fetch_packages(source, wanted)?;
-                self.fetched.insert(source.to_string(), Fetched::Partial(wanted.to_vec(), dir.clone()));
-                dir
-            }
-            _ => {
-                let dir = self.fetcher.fetch(source)?;
-                self.fetched.insert(source.to_string(), Fetched::Full(dir.clone()));
-                dir
-            }
+        let fetched = match wanted {
+            Some(wanted) if !full => self
+                .fetcher
+                .fetch_packages(source, wanted)
+                .map(|dir| (Fetched::Partial(wanted.to_vec(), dir.clone()), dir)),
+            _ => self.fetcher.fetch(source).map(|dir| (Fetched::Full(dir.clone()), dir)),
         };
-        Ok(dir)
+        match fetched {
+            Ok((how, dir)) => {
+                self.fetched.insert(source.to_string(), how);
+                Ok(dir)
+            }
+            Err(e) => {
+                self.fetched.insert(source.to_string(), Fetched::Failed);
+                Err(e)
+            }
+        }
     }
 
     /// Walk the chain (SPEC 2, 2.1): the configured registries first, then
@@ -581,11 +598,14 @@ impl<'a> Resolver<'a> {
             let parent = &group[index].0;
             let mut ancestors = parent.ancestors.clone();
             ancestors.push(link.source.clone());
+            // A registry of links speaks for what it holds and links to; a
+            // plain mod repo is covered by whoever linked to it.
+            let own = if has_links(&docs) { crate::testers::read(&dir) } else { None };
             let child = Frame {
                 scope: Scope { dir, source: Some(link.source.clone()), via: parent.chain_for_children() },
                 allow,
                 testers: parent.testers || link.testers,
-                lister: crate::testers::read(&parent.scope.dir).or_else(|| parent.lister.clone()),
+                lister: own.or_else(|| parent.lister.clone()),
                 configured: false,
                 depth: parent.depth + 1,
                 ancestors,
@@ -1142,6 +1162,54 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_registrys_password_covers_the_package_files_it_holds() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        let reg = net.dir("reg");
+        let repo = net.dir("repo");
+        write(&root, "reg.json", serde_json::json!({ "kind": "link", "source": "github:t/reg" }));
+        let testers = serde_json::to_value(crate::testers::TestersFile::new("inner")).unwrap();
+        write(&reg, "testers.json", testers);
+        write(&reg, "held.json", mod_doc("held", "g"));
+        write(&reg, "linked.json", serde_json::json!({ "kind": "link", "source": "github:t/repo" }));
+        write(&repo, "linked.json", mod_doc("linked", "g"));
+        // A plain mod repo's testers file is not a registry's: the mod is
+        // covered by the registry that links to it.
+        write(&repo, "testers.json", serde_json::to_value(crate::testers::TestersFile::new("repo")).unwrap());
+
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        // The registry's own file and the mod behind its link agree.
+        assert_eq!(resolver.resolve_project("held").unwrap().access, TesterAccess::Locked);
+        assert_eq!(resolver.resolve_project("linked").unwrap().access, TesterAccess::Locked);
+        assert!(resolver.unlocks("inner").unwrap().registry_wide);
+        resolver.unlock_testers(&["repo".to_string()]);
+        assert_eq!(resolver.resolve_project("linked").unwrap().access, TesterAccess::Locked);
+        resolver.unlock_testers(&["inner".to_string()]);
+        for id in ["held", "linked"] {
+            assert_eq!(resolver.resolve_project(id).unwrap().access, TesterAccess::Unlocked, "{id}");
+        }
+        for m in resolver.list_mods().unwrap() {
+            assert_eq!(m.access, TesterAccess::Unlocked, "{}", m.manifest.id);
+        }
+    }
+
+    #[test]
+    fn a_link_back_to_a_configured_registry_reuses_its_copy() {
+        let mut net = Net::new();
+        let inner = net.dir("inner");
+        let outer = net.dir("outer");
+        write(&inner, "m.json", serde_json::json!({ "kind": "link", "source": "github:t/outer", "packages": ["m"] }));
+        write(&outer, "m.json", mod_doc("m", "g"));
+        write(&outer, "other.json", mod_doc("other", "g"));
+        let sources = vec!["github:t/inner".to_string(), "github:t/outer".to_string()];
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        assert_eq!(ids(resolver.list_mods().unwrap()), vec!["m", "other"]);
+        drop(resolver);
+        assert_eq!(net.fetcher.fetched.iter().filter(|s| *s == "github:t/outer").count(), 1);
+    }
+
+    #[test]
     fn link_cycles_and_failed_fetches_are_passed_over() {
         let mut net = Net::new();
         let root = net.dir("root");
@@ -1166,7 +1234,7 @@ mod tests {
         assert!(resolver.resolve_project("missing").is_err());
         drop(resolver);
         // Each source was fetched once, however many links lead to it.
-        for source in ["github:t/a", "github:t/b", "github:t/repo"] {
+        for source in ["github:t/a", "github:t/b", "github:t/repo", "github:t/gone"] {
             assert_eq!(net.fetcher.fetched.iter().filter(|s| *s == source).count(), 1, "{source}");
         }
     }

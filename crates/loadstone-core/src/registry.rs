@@ -276,10 +276,30 @@ pub struct Resolver<'a> {
     /// password unlocks only what its own registry, or its own package,
     /// says it does.
     pub passwords: Vec<String>,
-    /// Ids of the mods the last [`Resolver::list_mods`] left out because
-    /// their package files are written for a newer Loadstone (SPEC 17), so
-    /// a frontend can say why they are missing.
-    pub too_new: Vec<String>,
+    /// The mods the last [`Resolver::list_mods`] could not list because
+    /// their package files are written for a newer Loadstone (SPEC 17). A
+    /// frontend shows them as unavailable until Loadstone is updated.
+    pub too_new: Vec<TooNew>,
+}
+
+/// A mod whose package file is written for a newer Loadstone. Only what
+/// can be trusted across versions is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooNew {
+    pub id: String,
+    /// The package's `name` when it is still a plain string, else its id.
+    pub name: String,
+}
+
+impl TooNew {
+    fn of(doc: &serde_json::Value) -> Self {
+        let id = doc_id(doc).to_string();
+        let name = match doc.get("name").and_then(serde_json::Value::as_str) {
+            Some(name) if !name.trim().is_empty() => name.to_string(),
+            _ => id.clone(),
+        };
+        TooNew { id, name }
+    }
 }
 
 fn read_docs(dir: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
@@ -518,10 +538,10 @@ impl<'a> Resolver<'a> {
                 if doc_kind(&doc) == "mod" && !doc_id(&doc).is_empty() {
                     let id = doc_id(&doc).to_string();
                     if seen.insert(id.clone()) {
-                        // Written for a newer Loadstone: not listed, but
-                        // counted, never dropped without a word.
+                        // Written for a newer Loadstone: not usable, but
+                        // remembered, never dropped without a word.
                         if crate::types::check_manifest_version(&doc).is_err() {
-                            self.too_new.push(id);
+                            self.too_new.push(TooNew::of(&doc));
                             continue;
                         }
                         if let Ok(manifest) = serde_json::from_value::<ProjectManifest>(doc) {
@@ -585,8 +605,8 @@ impl<'a> Resolver<'a> {
                     // mean what this build thinks: a tester-only link
                     // keeps it out of sight altogether.
                     if !link.testers {
-                        seen.insert(id.clone());
-                        self.too_new.push(id);
+                        seen.insert(id);
+                        self.too_new.push(TooNew::of(&doc));
                     }
                     continue;
                 }

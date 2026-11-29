@@ -315,9 +315,10 @@ page-catalog-hidden-mods = { $count ->
     [many] تم إخفاء { $count } تعديلًا غير متاح لهذا الكمبيوتر.
    *[other] تم إخفاء { $count } تعديل غير متاح لهذا الكمبيوتر.
 }
-# Note above the mod list: some mods were written for a newer Loadstone than
-# this one, so they are left out until Loadstone is updated.
-page-catalog-too-new-mods = بعض التعديلات تحتاج إلى إصدار أحدث من Loadstone ولذلك تم إخفاؤها. حدّث Loadstone لعرضها.
+# A mod's status in the mod list, in place of "Not installed": the mod was
+# written for a newer Loadstone than this one and can't be opened until
+# Loadstone is updated.
+page-catalog-needs-update = يحتاج إلى إصدار أحدث من Loadstone
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = تعذّر تحميل الفهارس: { $error }
 

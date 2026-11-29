@@ -163,19 +163,26 @@ fn a_mod_for_a_newer_loadstone_is_counted_and_its_installer_can_still_update() {
     write(
         "tomorrow.json",
         json!({
-            "manifestVersion": MANIFEST_VERSION + 1, "id": "tomorrow", "name": ["a", "new", "shape"],
-            "source": "github:someone/tomorrow"
+            "manifestVersion": MANIFEST_VERSION + 1, "id": "tomorrow", "name": "Tomorrow",
+            "install": "not a list of steps", "source": "github:someone/tomorrow"
         }),
+    );
+    write(
+        "someday.json",
+        json!({ "manifestVersion": MANIFEST_VERSION + 1, "id": "someday", "name": ["a", "new", "shape"] }),
     );
 
     let sources = vec![registry.to_string_lossy().into_owned()];
     let mut fetcher = HttpFetcher::new(Some(tmp.path().join("cache")), Box::new(|_| {})).unwrap();
     let mut resolver = Resolver::from_sources(&sources, &mut fetcher).unwrap();
 
-    // The list leaves it out and says so, instead of dropping it silently.
+    // They can't be listed as usable mods, but they are remembered, with
+    // a name where it is still plain text, so a frontend can show them as
+    // needing an update instead of dropping them silently.
     let listed: Vec<String> = resolver.list_mods().unwrap().into_iter().map(|m| m.manifest.id).collect();
     assert_eq!(listed, vec!["today"]);
-    assert_eq!(resolver.too_new, vec!["tomorrow"]);
+    let too_new: Vec<(&str, &str)> = resolver.too_new.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect();
+    assert_eq!(too_new, vec![("someday", "someday"), ("tomorrow", "Tomorrow")]);
 
     // Opening it gives the update message.
     let err = resolver.resolve_project("tomorrow").unwrap_err();

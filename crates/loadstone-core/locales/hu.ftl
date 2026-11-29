@@ -299,9 +299,10 @@ page-catalog-hidden-mods = { $count ->
     [one] { $count } mod rejtve van, mert ezen a számítógépen nem érhető el.
    *[other] { $count } mod rejtve van, mert ezen a számítógépen nem érhető el.
 }
-# Note above the mod list: some mods were written for a newer Loadstone than
-# this one, so they are left out until Loadstone is updated.
-page-catalog-too-new-mods = Néhány modhoz a Loadstone újabb verziója szükséges, ezért rejtve vannak. Frissítse a Loadstone-t a megjelenítésükhöz.
+# A mod's status in the mod list, in place of "Not installed": the mod was
+# written for a newer Loadstone than this one and can't be opened until
+# Loadstone is updated.
+page-catalog-needs-update = A Loadstone újabb verziója szükséges
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Nem sikerült betölteni a jegyzékeket: { $error }
 

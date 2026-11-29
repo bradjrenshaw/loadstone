@@ -355,6 +355,10 @@ private:
     wxButton* refreshBtn_ = nullptr;
     wxStaticText* catalogNotes_ = nullptr;
     std::vector<wxString> entryIds_;
+    // Per entry: written for a newer Loadstone, so it can't be opened.
+    std::vector<bool> entryNeedsUpdate_;
+    // Whether the selected entry is one that can be opened.
+    bool CanOpenSelected() const;
 
     wxScrolledWindow* pagePanel_ = nullptr;
     wxString pageModId_;
@@ -556,16 +560,20 @@ void LoadstoneFrame::BuildCatalogPanel() {
     modList_ = new wxListBox(catalogPanel_, wxID_ANY);
     sizer->Add(modList_, 1, wxEXPAND | wxALL, 8);
     modList_->Bind(wxEVT_LISTBOX_DCLICK, [this](wxCommandEvent&) {
-        if (modList_->GetSelection() != wxNOT_FOUND)
-            OpenMod(entryIds_[modList_->GetSelection()]);
+        if (CanOpenSelected()) OpenMod(entryIds_[modList_->GetSelection()]);
+    });
+    // A mod that needs a newer Loadstone is listed, with that as its
+    // status, but Details is unavailable while it is selected.
+    modList_->Bind(wxEVT_LISTBOX, [this](wxCommandEvent& ev) {
+        if (!fetchInFlight_) detailsBtn_->Enable(CanOpenSelected());
+        ev.Skip();
     });
 
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
     detailsBtn_ = new wxButton(catalogPanel_, wxID_ANY, T("gui-button-details"));
     detailsBtn_->SetDefault(); // Enter in the list opens the selected mod
     detailsBtn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-        if (modList_->GetSelection() != wxNOT_FOUND)
-            OpenMod(entryIds_[modList_->GetSelection()]);
+        if (CanOpenSelected()) OpenMod(entryIds_[modList_->GetSelection()]);
     });
     refreshBtn_ = new wxButton(catalogPanel_, wxID_ANY, T("gui-button-refresh"));
     refreshBtn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { StartCatalogFetch(); });
@@ -582,6 +590,12 @@ void LoadstoneFrame::BuildCatalogPanel() {
     catalogPanel_->SetSizer(sizer);
 }
 
+bool LoadstoneFrame::CanOpenSelected() const {
+    int i = modList_->GetSelection();
+    if (i == wxNOT_FOUND || i >= static_cast<int>(entryIds_.size())) return false;
+    return i >= static_cast<int>(entryNeedsUpdate_.size()) || !entryNeedsUpdate_[i];
+}
+
 void LoadstoneFrame::StartCatalogFetch() {
     if (fetchInFlight_) return;
     fetchInFlight_ = true;
@@ -591,6 +605,7 @@ void LoadstoneFrame::StartCatalogFetch() {
     // Placeholder so the list never reads as empty while the fetch runs.
     modList_->Clear();
     entryIds_.clear();
+    entryNeedsUpdate_.clear();
     modList_->Append(T("gui-catalog-loading"));
 
     auto alive = alive_;
@@ -628,8 +643,10 @@ void LoadstoneFrame::OnCatalog(const loadstone::Catalog& catalog) {
 
     modList_->Clear();
     entryIds_.clear();
+    entryNeedsUpdate_.clear();
     for (const auto& e : catalog.entries) {
         entryIds_.push_back(FromRust(e.id));
+        entryNeedsUpdate_.push_back(e.needs_update);
         wxString summary = FromRust(e.summary);
         wxString line =
             summary.empty()
@@ -639,12 +656,12 @@ void LoadstoneFrame::OnCatalog(const loadstone::Catalog& catalog) {
         modList_->Append(line);
     }
     bool any = !entryIds_.empty();
-    detailsBtn_->Enable(any);
     if (any) {
         modList_->SetSelection(0);
     } else {
         modList_->Append(T("gui-catalog-empty"));
     }
+    detailsBtn_->Enable(CanOpenSelected());
 
     wxString notes;
     for (const auto& n : catalog.notes) {

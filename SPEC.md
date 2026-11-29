@@ -1208,9 +1208,11 @@ Refusing must not strand the user:
   `installers` list (and legacy `installer` block), one entry at a time, and
   only the package file's `source`, whatever `manifestVersion` either file
   declares. So those fields keep their meaning across versions.
-- A mod list leaves out a mod whose package file is newer than the client
-  understands, and says that some mods need a newer client rather than dropping
-  them silently.
+- A mod list still shows a mod whose package file is newer than the client
+  understands, marked as needing a newer client and not openable, rather than
+  dropping it silently. Its `id`, and its `name` when that is a plain string,
+  are all the client reads from such a file. A mod that is already installed
+  stays manageable from its install record.
 
 - **1** — the original format.
 - **2** — adds translated text (§18). Nothing else differs, so a file that

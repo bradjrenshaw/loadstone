@@ -287,9 +287,10 @@ page-catalog-tester-preview = { $name }(테스터 미리 보기)
 page-catalog-no-registries = 구성된 레지스트리가 없습니다. 설치된 모드만 표시합니다.
 # Note above the mod list: mods that cannot run on this operating system or processor are left out.
 page-catalog-hidden-mods = 이 컴퓨터에서 사용할 수 없는 모드 { $count }개를 숨겼습니다.
-# Note above the mod list: some mods were written for a newer Loadstone than
-# this one, so they are left out until Loadstone is updated.
-page-catalog-too-new-mods = 일부 모드는 최신 버전의 Loadstone이 필요하여 숨겨져 있습니다. 표시하려면 Loadstone을 업데이트하세요.
+# A mod's status in the mod list, in place of "Not installed": the mod was
+# written for a newer Loadstone than this one and can't be opened until
+# Loadstone is updated.
+page-catalog-needs-update = 최신 버전의 Loadstone 필요
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = 레지스트리를 불러올 수 없습니다: { $error }
 

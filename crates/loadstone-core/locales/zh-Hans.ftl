@@ -287,9 +287,10 @@ page-catalog-tester-preview = { $name }（测试人员预览）
 page-catalog-no-registries = 未配置模组源；仅显示已安装的模组。
 # Note above the mod list: mods that cannot run on this operating system or processor are left out.
 page-catalog-hidden-mods = 已隐藏 { $count } 个不适用于这台电脑的模组。
-# Note above the mod list: some mods were written for a newer Loadstone than
-# this one, so they are left out until Loadstone is updated.
-page-catalog-too-new-mods = 部分模组需要更新版本的 Loadstone，因此已隐藏。请更新 Loadstone 以查看这些模组。
+# A mod's status in the mod list, in place of "Not installed": the mod was
+# written for a newer Loadstone than this one and can't be opened until
+# Loadstone is updated.
+page-catalog-needs-update = 需要更新版本的 Loadstone
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = 无法加载模组源：{ $error }
 

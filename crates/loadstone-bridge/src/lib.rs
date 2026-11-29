@@ -49,6 +49,10 @@ mod ffi {
         installed_version: String,
         /// Display text: "Not installed", "Installed 1.0.9", ...
         status: String,
+        /// Written for a newer Loadstone (SPEC 17): listed so the user
+        /// knows it exists, but it can't be opened until Loadstone is
+        /// updated. `status` says so.
+        needs_update: bool,
     }
 
     struct Catalog {
@@ -906,6 +910,8 @@ fn fetch_catalog_inner(embedded: &str, state_dir: &str) -> Result<Catalog> {
     let notes = Rc::new(RefCell::new(Vec::new()));
 
     let mut mods: Vec<ResolvedPackage> = Vec::new();
+    // Mods written for a newer Loadstone than this one (SPEC 17).
+    let mut too_new: Vec<loadstone_core::registry::TooNew> = Vec::new();
     // Mods with no state record whose files are nonetheless present in a
     // detected game copy — installed by hand or by an old standalone
     // installer.
@@ -937,11 +943,7 @@ fn fetch_catalog_inner(embedded: &str, state_dir: &str) -> Result<Catalog> {
                     if hidden > 0 {
                         notes.borrow_mut().push(t!("page-catalog-hidden-mods", count = hidden));
                     }
-                    // Mods written for a newer Loadstone are left out too,
-                    // with the way to get them back.
-                    if !r.too_new.is_empty() {
-                        notes.borrow_mut().push(t!("page-catalog-too-new-mods"));
-                    }
+                    too_new = r.too_new.clone();
                     for m in &list {
                         if installed.iter().any(|s| s.id == m.manifest.id) {
                             continue;
@@ -994,6 +996,24 @@ fn fetch_catalog_inner(embedded: &str, state_dir: &str) -> Result<Catalog> {
             } else {
                 aggregate_status(&installs)
             },
+            needs_update: false,
+        });
+    }
+    // Mods this build is too old for are listed as unavailable, with the
+    // reason in place of a status, rather than hidden. One that is
+    // installed stays manageable: the loop below lists it from its record.
+    for m in &too_new {
+        if installed.iter().any(|s| s.id == m.id) {
+            continue;
+        }
+        entries.push(CatalogEntry {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            summary: String::new(),
+            game: String::new(),
+            installed_version: String::new(),
+            status: t!("page-catalog-needs-update"),
+            needs_update: true,
         });
     }
     // Installed mods that no configured registry lists still appear, so
@@ -1018,6 +1038,7 @@ fn fetch_catalog_inner(embedded: &str, state_dir: &str) -> Result<Catalog> {
             game: state.game.clone(),
             installed_version: state.version.clone(),
             status: aggregate_status(&copies),
+            needs_update: false,
         });
     }
     entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));

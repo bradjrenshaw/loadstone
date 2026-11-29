@@ -307,9 +307,10 @@ page-catalog-hidden-mods = { $count ->
     [many] Ukryto { $count } modów niedostępnych na tym komputerze.
    *[other] Ukryto { $count } moda niedostępnego na tym komputerze.
 }
-# Note above the mod list: some mods were written for a newer Loadstone than
-# this one, so they are left out until Loadstone is updated.
-page-catalog-too-new-mods = Niektóre mody wymagają nowszej wersji programu Loadstone i są ukryte. Zaktualizuj Loadstone, aby je zobaczyć.
+# A mod's status in the mod list, in place of "Not installed": the mod was
+# written for a newer Loadstone than this one and can't be opened until
+# Loadstone is updated.
+page-catalog-needs-update = Wymaga nowszej wersji programu Loadstone
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Nie udało się wczytać rejestrów: { $error }
 

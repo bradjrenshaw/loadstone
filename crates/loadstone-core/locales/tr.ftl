@@ -299,9 +299,10 @@ page-catalog-hidden-mods = { $count ->
     [one] Bu bilgisayarda kullanılamayan { $count } mod gizlendi.
    *[other] Bu bilgisayarda kullanılamayan { $count } mod gizlendi.
 }
-# Note above the mod list: some mods were written for a newer Loadstone than
-# this one, so they are left out until Loadstone is updated.
-page-catalog-too-new-mods = Bazı modlar Loadstone'un daha yeni bir sürümünü gerektirdiği için gizlendi. Bunları görmek için Loadstone'u güncelleyin.
+# A mod's status in the mod list, in place of "Not installed": the mod was
+# written for a newer Loadstone than this one and can't be opened until
+# Loadstone is updated.
+page-catalog-needs-update = Loadstone'un daha yeni bir sürümünü gerektirir
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Kayıt defterleri yüklenemedi: { $error }
 

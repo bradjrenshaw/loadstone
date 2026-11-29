@@ -287,9 +287,10 @@ page-catalog-tester-preview = { $name }（テスター向けプレビュー）
 page-catalog-no-registries = レジストリが設定されていません。インストール済みの MOD のみを表示しています。
 # Note above the mod list: mods that cannot run on this operating system or processor are left out.
 page-catalog-hidden-mods = このコンピューターで利用できない MOD { $count } 個を非表示にしています。
-# Note above the mod list: some mods were written for a newer Loadstone than
-# this one, so they are left out until Loadstone is updated.
-page-catalog-too-new-mods = 一部の MOD には新しいバージョンの Loadstone が必要なため、非表示になっています。表示するには Loadstone を更新してください。
+# A mod's status in the mod list, in place of "Not installed": the mod was
+# written for a newer Loadstone than this one and can't be opened until
+# Loadstone is updated.
+page-catalog-needs-update = 新しいバージョンの Loadstone が必要
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = レジストリを読み込めませんでした: { $error }
 

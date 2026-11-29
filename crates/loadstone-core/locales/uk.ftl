@@ -307,9 +307,10 @@ page-catalog-hidden-mods = { $count ->
     [many] Приховано { $count } модів, недоступних для цього комп’ютера.
    *[other] Приховано { $count } мода, недоступних для цього комп’ютера.
 }
-# Note above the mod list: some mods were written for a newer Loadstone than
-# this one, so they are left out until Loadstone is updated.
-page-catalog-too-new-mods = Деяким модам потрібна новіша версія Loadstone, тому їх приховано. Оновіть Loadstone, щоб побачити їх.
+# A mod's status in the mod list, in place of "Not installed": the mod was
+# written for a newer Loadstone than this one and can't be opened until
+# Loadstone is updated.
+page-catalog-needs-update = Потрібна новіша версія Loadstone
 # Note shown when the mod lists could not be read. $error is the underlying error text.
 page-registries-failed = Не вдалося завантажити реєстри: { $error }
 

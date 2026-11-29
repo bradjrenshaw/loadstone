@@ -19,6 +19,14 @@ flate2 = "1"
 reqwest = { version = "0.12", features = ["blocking"] }
 # OS credential store for account tokens (Windows Credential Manager, macOS Keychain).
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
+fluent-bundle = "0.16"
+# "cldr": match languages with real likely-subtags data (zh-TW is zh-Hant),
+# not the small built-in table.
+fluent-langneg = { version = "0.13", features = ["cldr"] }
+unic-langid = { version = "0.9", features = ["likelysubtags"] }
+sys-locale = "0.3"
 
 [dev-dependencies]
+fluent-syntax = "0.12"
+regex = "1.13"
 tempfile.workspace = true

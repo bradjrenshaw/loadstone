@@ -463,19 +463,15 @@ pub fn install(opts: &InstallOptions, ui: &mut dyn EngineUi) -> Result<String> {
     }
 
     // Dependencies first, so the mod lands on a working loader. They resolve
-    // through the mod's own chain: its scope innermost, then the registries.
+    // through the mod's own chain: its scope innermost, then the linked
+    // registries it was reached through, then the configured registries.
     if !opts.no_deps {
-        let mut dep_scopes = vec![mod_scope.clone()];
+        let mut dep_scopes = mod_scope.chain();
         dep_scopes.extend(base_scopes.iter().cloned());
         // The tester passwords come along, so a tester-only mod can depend
         // on a tester-only tool.
-        let mut dep_resolver =
-            Resolver {
-            scopes: dep_scopes,
-            fetcher: &mut fetcher,
-            passwords: opts.tester_passwords.clone(),
-            too_new: Vec::new(),
-        };
+        let mut dep_resolver = Resolver::new(dep_scopes, &mut fetcher);
+        dep_resolver.passwords = opts.tester_passwords.clone();
         // Install options belong to the mod; its tools are installed without.
         let mod_options = std::mem::take(&mut ctx.options);
         for dep in &manifest.dependencies {

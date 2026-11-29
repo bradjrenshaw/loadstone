@@ -1,7 +1,8 @@
 //! Registry resolution (SPEC §2): turning registry sources into local
 //! directories of package files, and resolving a package id through the
 //! scope chain — full package files first, then link files, innermost
-//! registry first.
+//! registry first. Links nest: a linked registry's own links are followed
+//! too, each narrowing what may be resolved through it.
 //!
 //! Remote registries are fetched as repo zipballs (no API token, no rate
 //! limit) and only their `loadstone-packages/*.json` entries are kept, in a
@@ -23,6 +24,10 @@ pub struct Scope {
     /// `github:owner/repo` when the directory is a fetched checkout of that
     /// repo; None for plain local directories.
     pub source: Option<String>,
+    /// The linked registries this one was reached through, innermost
+    /// first, not counting the configured ones (SPEC 2.1). Empty for a
+    /// configured registry and for the target of a link held by one.
+    pub via: Vec<Scope>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,7 +151,11 @@ impl RegistryFetcher for HttpFetcher {
     /// dependency files hosted alongside come too; ones that 404 are
     /// expected (hosted in an outer scope instead). Any required file
     /// missing or unparsable falls back to the zipball path, so repos
-    /// that ignore the naming convention still resolve.
+    /// that ignore the naming convention still resolve. So does a link
+    /// file under an allowlisted id: the source is a registry of links,
+    /// whose game packages and further links the chain needs whole. A link
+    /// file that is only referenced (a dependency the repo links to) is
+    /// kept like any other file and followed from the cached copy.
     fn fetch_packages(&mut self, source: &str, wanted: &[String]) -> Result<PathBuf> {
         if !source::is_remote(source)
             || wanted.is_empty()
@@ -187,6 +196,13 @@ impl RegistryFetcher for HttpFetcher {
                 }
                 continue;
             };
+            // A link file under an allowlisted id: the source is a registry
+            // of links, which is fetched whole so its own game packages
+            // come along.
+            if required && doc.get("kind").and_then(serde_json::Value::as_str) == Some("link") {
+                complete = false;
+                break;
+            }
             if let Some(game) = doc.get("game").and_then(serde_json::Value::as_str) {
                 if is_plain_id(game) {
                     queue.push((game.to_string(), false));
@@ -268,6 +284,11 @@ fn extract_packages(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 // ---------------------------------------------------------------------------
 // Resolution through the scope chain.
 
+/// How many links deep a chain may go: configured registry, link, linked
+/// registry, link, and so on. Deeper links are not followed, so a long or
+/// looping chain costs a bounded number of fetches.
+pub const MAX_LINK_DEPTH: usize = 8;
+
 pub struct Resolver<'a> {
     pub scopes: Vec<Scope>,
     pub fetcher: &'a mut dyn RegistryFetcher,
@@ -280,6 +301,21 @@ pub struct Resolver<'a> {
     /// their package files are written for a newer Loadstone (SPEC 17). A
     /// frontend shows them as unavailable until Loadstone is updated.
     pub too_new: Vec<TooNew>,
+    /// Sources fetched so far, the configured registries included, so a
+    /// source reached by several links is fetched once per resolver.
+    pub(crate) fetched: std::collections::BTreeMap<String, Fetched>,
+}
+
+/// A linked source this resolver already fetched.
+#[derive(Debug, Clone)]
+pub(crate) enum Fetched {
+    /// The whole `loadstone-packages/` directory.
+    Full(PathBuf),
+    /// Only these packages and the files they reference.
+    Partial(Vec<String>, PathBuf),
+    /// It could not be fetched; not tried again by this resolver, so a
+    /// dead link costs its wait once however many links lead to it.
+    Failed,
 }
 
 /// A mod whose package file is written for a newer Loadstone. Only what
@@ -302,7 +338,9 @@ impl TooNew {
     }
 }
 
-fn read_docs(dir: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
+type Docs = Vec<(PathBuf, serde_json::Value)>;
+
+fn read_docs(dir: &Path) -> Result<Docs> {
     let mut out = Vec::new();
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("failed to read {}", dir.display()))?
@@ -329,6 +367,87 @@ fn doc_id(doc: &serde_json::Value) -> &str {
     doc.get("id").and_then(serde_json::Value::as_str).unwrap_or("")
 }
 
+/// A project package file (mod, tool or library) with this id.
+fn is_project(doc: &serde_json::Value, id: &str) -> bool {
+    doc_id(doc) == id && !matches!(doc_kind(doc), "link" | "game" | "testers")
+}
+
+fn has_links(docs: &Docs) -> bool {
+    docs.iter().any(|(_, doc)| doc_kind(doc) == "link")
+}
+
+/// One registry reached while walking the chain: a configured one, or the
+/// target of a link followed from another.
+struct Frame {
+    /// Its directory, source, and the registries it was reached through.
+    scope: Scope,
+    /// The ids that may be resolved here: every link on the way narrows it
+    /// to its own allowlist. None when every link on the way was open.
+    allow: Option<Vec<String>>,
+    /// Reached through a tester-only link somewhere on the way (SPEC 2.3).
+    testers: bool,
+    /// The testers file covering the packages found here (SPEC 2.3): a
+    /// registry's own, where a registry is one the user configured or one
+    /// that holds links; otherwise that of the registry holding the link
+    /// that led here, or failing that the nearest one further out.
+    lister: Option<crate::testers::TestersFile>,
+    /// One of the configured registries, not a link target.
+    configured: bool,
+    /// Links followed to get here.
+    depth: usize,
+    /// The sources on the way here, so a link back to one is not followed.
+    ancestors: Vec<String>,
+}
+
+impl Frame {
+    /// Whether `id` may be resolved through the links that led here.
+    fn allows(&self, id: &str) -> bool {
+        self.allow.as_ref().is_none_or(|allow| allow.iter().any(|p| p == id))
+    }
+
+    /// The registry this frame is, as a scope for what it links to: first
+    /// in their chain, followed by the registries it was reached through.
+    /// A configured registry is already in every chain, so it adds none.
+    fn chain_for_children(&self) -> Vec<Scope> {
+        if self.configured {
+            return Vec::new();
+        }
+        self.scope.chain()
+    }
+}
+
+/// What a walk follows.
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+    /// Only links that can provide this id; None for all of them.
+    id: Option<&'a str>,
+    /// Follow tester-only links even with no tester password saved.
+    every_tester_link: bool,
+    /// A configured registry that can't be read is skipped, not an error.
+    lenient: bool,
+}
+
+/// The ids allowed through a link, given those allowed on the way to it:
+/// an open link passes on what came before; an allowlist narrows it.
+fn narrow(before: &Option<Vec<String>>, link: &[String]) -> Option<Vec<String>> {
+    match (before, link.is_empty()) {
+        (None, true) => None,
+        (None, false) => Some(link.to_vec()),
+        (Some(before), true) => Some(before.clone()),
+        (Some(before), false) => Some(before.iter().filter(|id| link.contains(id)).cloned().collect()),
+    }
+}
+
+impl Scope {
+    /// This scope followed by the registries it was reached through,
+    /// innermost first: the start of the chain its references resolve in.
+    pub fn chain(&self) -> Vec<Scope> {
+        let mut out = vec![Scope { dir: self.dir.clone(), source: self.source.clone(), via: Vec::new() }];
+        out.extend(self.via.iter().cloned());
+        out
+    }
+}
+
 impl<'a> Resolver<'a> {
     /// Build scopes from registry sources (profile order = innermost first).
     pub fn from_sources(
@@ -336,21 +455,174 @@ impl<'a> Resolver<'a> {
         fetcher: &'a mut dyn RegistryFetcher,
     ) -> Result<Self> {
         let mut scopes = Vec::new();
-        let mut resolver = Resolver { scopes: Vec::new(), fetcher, passwords: Vec::new(), too_new: Vec::new() };
+        let mut resolver = Resolver::new(Vec::new(), fetcher);
         for source in sources {
             let dir = resolver.fetcher.fetch(source)?;
             let src = source::is_remote(source).then(|| source.clone());
-            scopes.push(Scope { dir, source: src });
+            // A link that leads back to a configured registry reuses this
+            // copy; fetching part of it again would replace its cache.
+            if let Some(src) = &src {
+                resolver.fetched.insert(src.clone(), Fetched::Full(dir.clone()));
+            }
+            scopes.push(Scope { dir, source: src, via: Vec::new() });
         }
         resolver.scopes = scopes;
         Ok(resolver)
     }
 
+    /// A resolver over scopes already on disk.
+    pub fn new(scopes: Vec<Scope>, fetcher: &'a mut dyn RegistryFetcher) -> Self {
+        Resolver { scopes, fetcher, passwords: Vec::new(), too_new: Vec::new(), fetched: Default::default() }
+    }
+
+    /// Fetch a linked source: whole when `wanted` is None, else just those
+    /// packages if the fetcher can. Reuses an earlier fetch that covers
+    /// it; a second, different selection from one source fetches it whole,
+    /// since both share one cache directory.
+    fn fetch_link(&mut self, source: &str, wanted: Option<&[String]>) -> Result<PathBuf> {
+        let full = match (self.fetched.get(source), wanted) {
+            (Some(Fetched::Failed), _) => bail!("{source} could not be fetched"),
+            (Some(Fetched::Full(dir)), _) => return Ok(dir.clone()),
+            (Some(Fetched::Partial(had, dir)), Some(wanted)) if wanted.iter().all(|id| had.contains(id)) => {
+                return Ok(dir.clone())
+            }
+            (Some(Fetched::Partial(..)), _) | (None, None) => true,
+            (None, Some(_)) => false,
+        };
+        let fetched = match wanted {
+            Some(wanted) if !full => self
+                .fetcher
+                .fetch_packages(source, wanted)
+                .map(|dir| (Fetched::Partial(wanted.to_vec(), dir.clone()), dir)),
+            _ => self.fetcher.fetch(source).map(|dir| (Fetched::Full(dir.clone()), dir)),
+        };
+        match fetched {
+            Ok((how, dir)) => {
+                self.fetched.insert(source.to_string(), how);
+                Ok(dir)
+            }
+            Err(e) => {
+                self.fetched.insert(source.to_string(), Fetched::Failed);
+                Err(e)
+            }
+        }
+    }
+
+    /// Walk the chain (SPEC 2, 2.1): the configured registries first, then
+    /// the links in them, each target followed by the links it holds in
+    /// turn. `visit` sees every registry reached and stops the walk by
+    /// returning something.
+    ///
+    /// Within one set of registries, every package file is visited before
+    /// any link is followed; with an id, links that name it come before
+    /// open ones. Each link is followed all the way down before the next,
+    /// so whatever an earlier link leads to wins. A link back to a source
+    /// already on the way, or deeper than [`MAX_LINK_DEPTH`], is not
+    /// followed, and a source that can't be fetched or read is passed over.
+    fn walk<T>(
+        &mut self,
+        how: Walk<'_>,
+        visit: &mut dyn FnMut(&Frame, &Docs) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut group = Vec::new();
+        for scope in self.scopes.clone() {
+            let docs = match read_docs(&scope.dir) {
+                Ok(docs) => docs,
+                Err(_) if how.lenient => continue,
+                Err(e) => return Err(e),
+            };
+            let name = scope.source.clone().unwrap_or_else(|| scope.dir.to_string_lossy().into_owned());
+            let frame = Frame {
+                lister: crate::testers::read(&scope.dir),
+                scope,
+                allow: None,
+                testers: false,
+                configured: true,
+                depth: 0,
+                ancestors: vec![name],
+            };
+            group.push((frame, docs));
+        }
+        self.walk_group(group, how, visit)
+    }
+
+    fn walk_group<T>(
+        &mut self,
+        group: Vec<(Frame, Docs)>,
+        how: Walk<'_>,
+        visit: &mut dyn FnMut(&Frame, &Docs) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        for (frame, docs) in &group {
+            if let Some(found) = visit(frame, docs)? {
+                return Ok(Some(found));
+            }
+        }
+
+        // A tester-only link is followed only when some password is saved:
+        // whether one unlocks a package is known once its file is read,
+        // since the password may be the package's own.
+        let mut links: Vec<(usize, usize, LinkEntry, Option<Vec<String>>)> = Vec::new();
+        for (index, (frame, docs)) in group.iter().enumerate() {
+            if frame.depth >= MAX_LINK_DEPTH {
+                continue;
+            }
+            for (_, doc) in docs {
+                if doc_kind(doc) != "link" {
+                    continue;
+                }
+                let Ok(link) = serde_json::from_value::<LinkEntry>(doc.clone()) else { continue };
+                if link.testers && self.passwords.is_empty() && !how.every_tester_link {
+                    continue;
+                }
+                if frame.ancestors.contains(&link.source) {
+                    continue;
+                }
+                let allow = narrow(&frame.allow, &link.packages);
+                if allow.as_ref().is_some_and(Vec::is_empty) {
+                    continue; // nothing the outer links allow is listed here
+                }
+                let rank = match how.id {
+                    Some(id) if !allow.as_ref().is_none_or(|a| a.iter().any(|p| p == id)) => continue,
+                    Some(id) if link.packages.iter().any(|p| p == id) => index,
+                    Some(_) => index + 1000,
+                    None => index,
+                };
+                links.push((rank, index, link, allow));
+            }
+        }
+        links.sort_by_key(|(rank, ..)| *rank);
+
+        for (_, index, link, allow) in links {
+            let Ok(dir) = self.fetch_link(&link.source, allow.as_deref()) else { continue };
+            let Ok(docs) = read_docs(&dir) else { continue };
+            let parent = &group[index].0;
+            let mut ancestors = parent.ancestors.clone();
+            ancestors.push(link.source.clone());
+            // A registry of links speaks for what it holds and links to; a
+            // plain mod repo is covered by whoever linked to it.
+            let own = if has_links(&docs) { crate::testers::read(&dir) } else { None };
+            let child = Frame {
+                scope: Scope { dir, source: Some(link.source.clone()), via: parent.chain_for_children() },
+                allow,
+                testers: parent.testers || link.testers,
+                lister: own.or_else(|| parent.lister.clone()),
+                configured: false,
+                depth: parent.depth + 1,
+                ancestors,
+            };
+            if let Some(found) = self.walk_group(vec![(child, docs)], how, visit)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     /// Use the tester passwords the user entered (SPEC 2.3). Each is tried
     /// against the password that covers a package: its own, from its
     /// package file, or else that of the registry listing it. Returns
-    /// whether one of them is a registry's password here; a package's own
-    /// password only shows once the package is resolved or listed.
+    /// whether one of them is a configured registry's password; a linked
+    /// registry's, or a package's own, only shows once packages are
+    /// resolved or listed.
     pub fn unlock_testers(&mut self, passwords: &[String]) -> bool {
         self.passwords = passwords.to_vec();
         self.scopes.iter().any(|scope| {
@@ -358,14 +630,20 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// What `password` unlocks here: a registry, and the mods whose own
-    /// password it is. Follows the links, tester-only ones included.
+    /// What `password` unlocks here: a registry, configured or linked, and
+    /// the mods whose own password it is. Follows the links, tester-only
+    /// ones included.
     pub fn unlocks(&mut self, password: &str) -> Result<crate::testers::Unlocks> {
-        let registry_wide =
-            self.scopes.iter().any(|scope| crate::testers::read(&scope.dir).is_some_and(|t| t.accepts(password)));
         let saved = std::mem::replace(&mut self.passwords, vec![password.to_string()]);
+        let how = Walk { id: None, every_tester_link: false, lenient: false };
+        let registry_wide = self.walk(how, &mut |frame, docs| {
+            let lists = frame.configured || has_links(docs);
+            let accepts = lists && crate::testers::read(&frame.scope.dir).is_some_and(|t| t.accepts(password));
+            Ok(accepts.then_some(()))
+        });
         let listed = self.list_mods();
         self.passwords = saved;
+        let registry_wide = registry_wide?.is_some();
         let mut packages: Vec<String> = listed?
             .into_iter()
             .filter(|m| m.manifest.testers.as_ref().is_some_and(|own| own.accepts(password)))
@@ -377,88 +655,47 @@ impl<'a> Resolver<'a> {
 
     /// Whether there is anything here a tester password could unlock: a
     /// registry with a testers file, a tester-only link, or a listed mod
-    /// with a password of its own.
+    /// with a password of its own. Linked registries count too.
     pub fn offers_testers(&mut self) -> bool {
-        let gated = self.scopes.iter().any(|scope| {
-            crate::testers::read(&scope.dir).is_some()
-                || read_docs(&scope.dir).is_ok_and(|docs| {
-                    docs.iter().any(|(_, doc)| {
-                        doc_kind(doc) == "link" && doc.get("testers").and_then(serde_json::Value::as_bool) == Some(true)
-                    })
-                })
+        let how = Walk { id: None, every_tester_link: false, lenient: true };
+        let gated = self.walk(how, &mut |frame, docs| {
+            let lists = frame.configured || has_links(docs);
+            let gated = (lists && crate::testers::read(&frame.scope.dir).is_some())
+                || docs.iter().any(|(_, doc)| {
+                    doc_kind(doc) == "link" && doc.get("testers").and_then(serde_json::Value::as_bool) == Some(true)
+                });
+            Ok(gated.then_some(()))
         });
-        gated || self.list_mods().is_ok_and(|mods| mods.iter().any(|m| m.manifest.testers.is_some()))
+        gated.is_ok_and(|g| g.is_some())
+            || self.list_mods().is_ok_and(|mods| mods.iter().any(|m| m.manifest.testers.is_some()))
     }
 
     /// Find a project package (mod/tool/library) by id: full files across
-    /// all scopes first, then link files — followed by fetching the linked
-    /// repo and looking again (one level, per SPEC §2).
+    /// all scopes first, then link files — each followed by fetching the
+    /// linked registry and looking again, through the links it holds in
+    /// turn (SPEC §2).
     pub fn resolve_project(&mut self, id: &str) -> Result<ResolvedPackage> {
-        // Pass 1: full package files.
-        for scope in &self.scopes {
-            for (_, doc) in read_docs(&scope.dir)? {
-                if doc_id(&doc) == id && doc_kind(&doc) != "link" && doc_kind(&doc) != "game" {
-                    crate::types::check_manifest_version(&doc)?;
-                    let manifest: ProjectManifest = serde_json::from_value(doc)
-                        .with_context(|| format!("package \"{id}\" is not a valid project manifest"))?;
-                    let release_source = manifest.source.clone().or_else(|| scope.source.clone());
-                    let registry = crate::testers::read(&scope.dir);
-                    let access = crate::testers::access(manifest.testers.as_ref(), registry.as_ref(), &self.passwords);
-                    return Ok(ResolvedPackage { manifest, scope: scope.clone(), release_source, testers: false, access });
-                }
+        let passwords = self.passwords.clone();
+        let how = Walk { id: Some(id), every_tester_link: false, lenient: false };
+        let found = self.walk(how, &mut |frame, docs| {
+            if !frame.allows(id) {
+                return Ok(None);
             }
-        }
-
-        // Pass 2: links. Allowlisted links for this id first, then open links.
-        // Each carries the testers file of the registry holding the link.
-        // A tester-only link is followed only when some password is saved:
-        // whether one unlocks the package is known once its file is read,
-        // since the password may be the package's own.
-        let mut candidates: Vec<(usize, LinkEntry, Option<crate::testers::TestersFile>)> = Vec::new();
-        for (rank, scope) in self.scopes.iter().enumerate() {
-            let registry = crate::testers::read(&scope.dir);
-            for (_, doc) in read_docs(&scope.dir)? {
-                if doc_kind(&doc) == "link" {
-                    if let Ok(link) = serde_json::from_value::<LinkEntry>(doc) {
-                        if link.testers && self.passwords.is_empty() {
-                            continue;
-                        }
-                        let allowlisted = link.packages.iter().any(|p| p == id);
-                        let open = link.packages.is_empty();
-                        if allowlisted || open {
-                            candidates.push((if allowlisted { rank } else { rank + 1000 }, link, registry.clone()));
-                        }
-                    }
-                }
+            let Some((_, doc)) = docs.iter().find(|(_, doc)| is_project(doc, id)) else { return Ok(None) };
+            crate::types::check_manifest_version(doc)?;
+            let manifest: ProjectManifest = serde_json::from_value(doc.clone())
+                .with_context(|| format!("package \"{id}\" is not a valid project manifest"))?;
+            let access = crate::testers::access(manifest.testers.as_ref(), frame.lister.as_ref(), &passwords);
+            if frame.testers && access != TesterAccess::Unlocked {
+                return Ok(None); // hidden through this link; another may still list it
             }
+            let release_source = manifest.source.clone().or_else(|| frame.scope.source.clone());
+            Ok(Some(ResolvedPackage { manifest, scope: frame.scope.clone(), release_source, testers: frame.testers, access }))
+        })?;
+        match found {
+            Some(found) => Ok(found),
+            None => bail!("{}", crate::t!("core-registry-package-not-found", id = id)),
         }
-        candidates.sort_by_key(|(rank, _, _)| *rank);
-        for (_, link, registry) in candidates {
-            let fetched = if link.packages.is_empty() {
-                self.fetcher.fetch(&link.source)
-            } else {
-                self.fetcher.fetch_packages(&link.source, &link.packages)
-            };
-            let dir = match fetched {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            for (_, doc) in read_docs(&dir)? {
-                if doc_id(&doc) == id && doc_kind(&doc) != "link" && doc_kind(&doc) != "game" {
-                    crate::types::check_manifest_version(&doc)?;
-                    let manifest: ProjectManifest = serde_json::from_value(doc)
-                        .with_context(|| format!("package \"{id}\" is not a valid project manifest"))?;
-                    let access = crate::testers::access(manifest.testers.as_ref(), registry.as_ref(), &self.passwords);
-                    if link.testers && access != TesterAccess::Unlocked {
-                        break; // hidden through this link; another may still list it
-                    }
-                    let scope = Scope { dir: dir.clone(), source: Some(link.source.clone()) };
-                    let release_source = manifest.source.clone().or_else(|| scope.source.clone());
-                    return Ok(ResolvedPackage { manifest, scope, release_source, testers: link.testers, access });
-                }
-            }
-        }
-        bail!("{}", crate::t!("core-registry-package-not-found", id = id))
     }
 
     /// The repo a package's releases come from, read without the
@@ -467,51 +704,26 @@ impl<'a> Resolver<'a> {
     /// package file is written for a newer Loadstone, which is exactly
     /// when the user is told to update (SPEC 17).
     pub fn release_source_of(&mut self, id: &str) -> Option<String> {
-        let is_package =
-            |doc: &serde_json::Value| doc_id(doc) == id && doc_kind(doc) != "link" && doc_kind(doc) != "game";
-        let own_source =
-            |doc: &serde_json::Value| doc.get("source").and_then(serde_json::Value::as_str).map(str::to_string);
-        for scope in &self.scopes {
-            for (_, doc) in read_docs(&scope.dir).unwrap_or_default() {
-                if is_package(&doc) {
-                    return own_source(&doc).or_else(|| scope.source.clone());
-                }
+        let how = Walk { id: Some(id), every_tester_link: true, lenient: true };
+        let found = self.walk(how, &mut |frame, docs| {
+            if !frame.allows(id) {
+                return Ok(None);
             }
-        }
-        let mut links: Vec<(usize, LinkEntry)> = Vec::new();
-        for (rank, scope) in self.scopes.iter().enumerate() {
-            for (_, doc) in read_docs(&scope.dir).unwrap_or_default() {
-                if doc_kind(&doc) != "link" {
-                    continue;
-                }
-                let Ok(link) = serde_json::from_value::<LinkEntry>(doc) else { continue };
-                let allowlisted = link.packages.iter().any(|p| p == id);
-                if allowlisted || link.packages.is_empty() {
-                    links.push((if allowlisted { rank } else { rank + 1000 }, link));
-                }
-            }
-        }
-        links.sort_by_key(|(rank, _)| *rank);
-        for (_, link) in links {
-            let fetched = if link.packages.is_empty() {
-                self.fetcher.fetch(&link.source)
-            } else {
-                self.fetcher.fetch_packages(&link.source, &link.packages)
-            };
-            let Ok(dir) = fetched else { continue };
-            for (_, doc) in read_docs(&dir).unwrap_or_default() {
-                if is_package(&doc) {
-                    return own_source(&doc).or_else(|| Some(link.source.clone()));
-                }
-            }
-        }
-        None
+            Ok(docs.iter().find(|(_, doc)| is_project(doc, id)).map(|(_, doc)| {
+                doc.get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| frame.scope.source.clone())
+            }))
+        });
+        found.ok().flatten().flatten()
     }
 
     /// Resolve a game id through the chain for a package found in
-    /// `innermost`: that scope's directory first, then every scope in order.
+    /// `innermost`: that scope's directory first, then the registries it
+    /// was reached through, then every configured scope in order.
     pub fn resolve_game(&mut self, id: &str, innermost: &Scope) -> Result<GameManifest> {
-        let mut dirs: Vec<PathBuf> = vec![innermost.dir.clone()];
+        let mut dirs: Vec<PathBuf> = innermost.chain().into_iter().map(|s| s.dir).collect();
         dirs.extend(self.scopes.iter().map(|s| s.dir.clone()));
         for dir in dirs {
             for (_, doc) in read_docs(&dir)? {
@@ -526,103 +738,59 @@ impl<'a> Resolver<'a> {
     }
 
     /// Every mod visible through the chain (for manager-mode browsing):
-    /// full mod files plus link targets, deduplicated by id, innermost wins.
+    /// full mod files plus link targets, through linked registries too,
+    /// deduplicated by id, innermost wins.
     pub fn list_mods(&mut self) -> Result<Vec<ResolvedPackage>> {
+        let passwords = self.passwords.clone();
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
-        self.too_new.clear();
-        // Full files.
-        for scope in self.scopes.clone() {
-            let registry = crate::testers::read(&scope.dir);
-            for (_, doc) in read_docs(&scope.dir)? {
-                if doc_kind(&doc) == "mod" && !doc_id(&doc).is_empty() {
-                    let id = doc_id(&doc).to_string();
-                    if seen.insert(id.clone()) {
-                        // Written for a newer Loadstone: not usable, but
-                        // remembered, never dropped without a word.
-                        if crate::types::check_manifest_version(&doc).is_err() {
-                            self.too_new.push(TooNew::of(&doc));
-                            continue;
-                        }
-                        if let Ok(manifest) = serde_json::from_value::<ProjectManifest>(doc) {
-                            if manifest.kind == Kind::Mod {
-                                let release_source =
-                                    manifest.source.clone().or_else(|| scope.source.clone());
-                                let access = crate::testers::access(
-                                    manifest.testers.as_ref(),
-                                    registry.as_ref(),
-                                    &self.passwords,
-                                );
-                                out.push(ResolvedPackage {
-                                    manifest,
-                                    scope: scope.clone(),
-                                    release_source,
-                                    testers: false,
-                                    access,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Linked repos. A tester-only link is followed only when some
-        // password is saved; each mod it lists is then checked on its own,
-        // since the password that unlocks it may be the mod's.
-        let mut links = Vec::new();
-        for scope in &self.scopes {
-            let registry = crate::testers::read(&scope.dir);
-            for (_, doc) in read_docs(&scope.dir)? {
-                if doc_kind(&doc) == "link" {
-                    if let Ok(link) = serde_json::from_value::<LinkEntry>(doc) {
-                        if !link.testers || !self.passwords.is_empty() {
-                            links.push((link, registry.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        for (link, registry) in links {
-            let fetched = if link.packages.is_empty() {
-                self.fetcher.fetch(&link.source)
-            } else {
-                self.fetcher.fetch_packages(&link.source, &link.packages)
-            };
-            let Ok(dir) = fetched else { continue };
-            for (_, doc) in read_docs(&dir)? {
-                if doc_kind(&doc) != "mod" || doc_id(&doc).is_empty() {
+        let mut too_new = Vec::new();
+        let how = Walk { id: None, every_tester_link: false, lenient: false };
+        self.walk::<()>(how, &mut |frame, docs| {
+            for (_, doc) in docs {
+                if doc_kind(doc) != "mod" || doc_id(doc).is_empty() {
                     continue;
                 }
-                let id = doc_id(&doc).to_string();
-                if !link.packages.is_empty() && !link.packages.iter().any(|p| p == &id) {
+                let id = doc_id(doc).to_string();
+                if !frame.allows(&id) || seen.contains(&id) {
                     continue;
                 }
-                if seen.contains(&id) {
-                    continue;
-                }
-                if crate::types::check_manifest_version(&doc).is_err() {
-                    // Its password, if it has one, can't be trusted to
-                    // mean what this build thinks: a tester-only link
-                    // keeps it out of sight altogether.
-                    if !link.testers {
+                // Written for a newer Loadstone: not usable, but remembered,
+                // never dropped without a word. Through a tester-only link
+                // its password can't be trusted to mean what this build
+                // thinks, so it stays out of sight altogether.
+                if crate::types::check_manifest_version(doc).is_err() {
+                    if !frame.testers {
                         seen.insert(id);
-                        self.too_new.push(TooNew::of(&doc));
+                        too_new.push(TooNew::of(doc));
                     }
                     continue;
                 }
-                let Ok(manifest) = serde_json::from_value::<ProjectManifest>(doc) else { continue };
-                let access = crate::testers::access(manifest.testers.as_ref(), registry.as_ref(), &self.passwords);
-                if link.testers && access != TesterAccess::Unlocked {
+                let Ok(manifest) = serde_json::from_value::<ProjectManifest>(doc.clone()) else {
+                    if frame.configured {
+                        seen.insert(id);
+                    }
+                    continue;
+                };
+                let access = crate::testers::access(manifest.testers.as_ref(), frame.lister.as_ref(), &passwords);
+                if frame.testers && access != TesterAccess::Unlocked {
                     continue; // hidden through this link; another may still list it
                 }
                 seen.insert(id);
                 if manifest.kind == Kind::Mod {
-                    let scope = Scope { dir: dir.clone(), source: Some(link.source.clone()) };
-                    let release_source = manifest.source.clone().or_else(|| scope.source.clone());
-                    out.push(ResolvedPackage { manifest, scope, release_source, testers: link.testers, access });
+                    let release_source = manifest.source.clone().or_else(|| frame.scope.source.clone());
+                    out.push(ResolvedPackage {
+                        manifest,
+                        scope: frame.scope.clone(),
+                        release_source,
+                        testers: frame.testers,
+                        access,
+                    });
                 }
             }
-        }
+            Ok(None)
+        })?;
+        self.too_new = too_new;
         Ok(out)
     }
 }
@@ -775,5 +943,318 @@ mod tests {
         let mods = resolver.list_mods().unwrap();
         assert_eq!(mods.len(), 1);
         assert_eq!(mods[0].manifest.name.get(), "Inner");
+    }
+
+    // -- Nested links: a registry that links to registries of links. -----
+
+    fn mod_doc(id: &str, game: &str) -> serde_json::Value {
+        serde_json::json!({ "manifestVersion": 1, "id": id, "name": id, "description": "d",
+                             "authors": ["a"], "game": game, "install": [] })
+    }
+
+    fn game_doc(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({ "manifestVersion": 1, "kind": "game", "id": id, "name": name,
+                             "userData": { "windows": "${appData}/G" } })
+    }
+
+    fn link(source: &str, packages: &[&str]) -> serde_json::Value {
+        serde_json::json!({ "kind": "link", "source": source, "packages": packages })
+    }
+
+    /// Fixture directories under one temp root, each mapped to
+    /// `github:t/<name>`.
+    struct Net {
+        tmp: tempfile::TempDir,
+        fetcher: FakeFetcher,
+    }
+
+    impl Net {
+        fn new() -> Self {
+            Net { tmp: tempfile::tempdir().unwrap(), fetcher: FakeFetcher::default() }
+        }
+
+        /// The directory for `name`; a remote source unless it is "root".
+        fn dir(&mut self, name: &str) -> PathBuf {
+            let dir = self.tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if name != "root" {
+                self.fetcher.map.insert(format!("github:t/{name}"), dir.clone());
+            }
+            dir
+        }
+
+        fn root(&self) -> Vec<String> {
+            vec![self.tmp.path().join("root").to_string_lossy().into_owned()]
+        }
+    }
+
+    fn ids(mods: Vec<ResolvedPackage>) -> Vec<String> {
+        mods.into_iter().map(|m| m.manifest.id).collect()
+    }
+
+    #[test]
+    fn resolves_through_two_levels_of_links() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        let reg = net.dir("reg");
+        let repo = net.dir("repo");
+        // The configured registry links openly to a registry of links,
+        // which links to the mod repo with an allowlist.
+        write(&root, "reg.json", serde_json::json!({ "kind": "link", "source": "github:t/reg" }));
+        write(&root, "g.json", game_doc("g", "Root Copy"));
+        write(&root, "h.json", game_doc("h", "Root H"));
+        write(&reg, "m.json", link("github:t/repo", &["m"]));
+        write(&reg, "g.json", game_doc("g", "Reg Copy"));
+        write(&repo, "m.json", mod_doc("m", "g"));
+
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        let resolved = resolver.resolve_project("m").unwrap();
+        assert_eq!(resolved.release_source.as_deref(), Some("github:t/repo"));
+        assert!(!resolved.testers);
+        // The chain: the mod repo, then the registry it was reached
+        // through; the configured one comes from the resolver.
+        let chain: Vec<Option<String>> = resolved.scope.chain().into_iter().map(|s| s.source).collect();
+        assert_eq!(chain, vec![Some("github:t/repo".to_string()), Some("github:t/reg".to_string())]);
+
+        // The game resolves in the linked registry before the configured one,
+        // and falls through to the configured one when only it has a copy.
+        assert_eq!(resolver.resolve_game("g", &resolved.scope).unwrap().name.get(), "Reg Copy");
+        assert_eq!(resolver.resolve_game("h", &resolved.scope).unwrap().name.get(), "Root H");
+        // The mod repo's own copy wins over both.
+        write(&repo, "g.json", game_doc("g", "Repo Copy"));
+        assert_eq!(resolver.resolve_game("g", &resolved.scope).unwrap().name.get(), "Repo Copy");
+
+        // Self-update finds the source the same way.
+        assert_eq!(resolver.release_source_of("m").as_deref(), Some("github:t/repo"));
+        assert!(resolver.resolve_project("other").is_err());
+        assert_eq!(resolver.release_source_of("other"), None);
+    }
+
+    #[test]
+    fn list_mods_spans_two_levels_innermost_first() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        let reg = net.dir("reg");
+        let one = net.dir("one");
+        let two = net.dir("two");
+        write(&root, "a.json", mod_doc("a", "g"));
+        write(&root, "reg.json", serde_json::json!({ "kind": "link", "source": "github:t/reg" }));
+        write(&reg, "1.json", link("github:t/one", &[]));
+        write(&reg, "2.json", link("github:t/two", &["b"]));
+        // "a" again, deeper: the configured registry's copy wins.
+        write(&one, "a.json", serde_json::json!({ "manifestVersion": 1, "id": "a", "name": "Deep A",
+                                                   "game": "g", "install": [] }));
+        write(&one, "c.json", mod_doc("c", "g"));
+        write(&two, "b.json", mod_doc("b", "g"));
+        write(&two, "x.json", mod_doc("x", "g")); // not on two's allowlist
+
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        let mods = resolver.list_mods().unwrap();
+        let a = mods.iter().find(|m| m.manifest.id == "a").unwrap();
+        assert_eq!(a.manifest.name.get(), "a");
+        assert_eq!(ids(mods), vec!["a", "c", "b"]);
+        let b = resolver.resolve_project("b").unwrap();
+        assert_eq!(b.scope.via.len(), 1);
+        assert!(resolver.resolve_project("x").is_err());
+    }
+
+    #[test]
+    fn an_outer_allowlist_constrains_every_level_below() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        let reg = net.dir("reg");
+        let open = net.dir("open");
+        let named = net.dir("named");
+        let other = net.dir("other");
+        write(&root, "reg.json", link("github:t/reg", &["b", "c"]));
+        // An open inner link: followed, but only for what the outer allows.
+        write(&reg, "open.json", link("github:t/open", &[]));
+        // An allowlisted inner link: narrowed to the ids both name.
+        write(&reg, "named.json", link("github:t/named", &["c", "d"]));
+        // An inner link that can provide nothing the outer allows.
+        write(&reg, "other.json", link("github:t/other", &["e"]));
+        write(&open, "b.json", mod_doc("b", "g"));
+        write(&open, "extra.json", mod_doc("extra", "g"));
+        write(&named, "c.json", mod_doc("c", "g"));
+        write(&named, "d.json", mod_doc("d", "g"));
+        write(&other, "e.json", mod_doc("e", "g"));
+
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        // File order within the linked registry: named.json, then open.json.
+        assert_eq!(ids(resolver.list_mods().unwrap()), vec!["c", "b"]);
+        assert!(resolver.resolve_project("b").is_ok());
+        assert!(resolver.resolve_project("c").is_ok());
+        for hidden in ["extra", "d", "e"] {
+            assert!(resolver.resolve_project(hidden).is_err(), "{hidden} is not on the outer allowlist");
+        }
+        drop(resolver);
+        // The link that can provide nothing allowed is never fetched; the
+        // others are fetched for the allowed ids only.
+        assert!(!net.fetcher.fetched.iter().any(|s| s == "github:t/other"));
+        let wanted = |source: &str| {
+            net.fetcher.package_fetches.iter().find(|(s, _)| s == source).map(|(_, w)| w.clone())
+        };
+        assert_eq!(wanted("github:t/reg"), Some(vec!["b".to_string(), "c".to_string()]));
+        assert_eq!(wanted("github:t/open"), Some(vec!["b".to_string(), "c".to_string()]));
+        assert_eq!(wanted("github:t/named"), Some(vec!["c".to_string()]));
+    }
+
+    #[test]
+    fn a_tester_only_link_gates_everything_reached_through_it() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        let reg = net.dir("reg");
+        let repo = net.dir("repo");
+        let testers = serde_json::to_value(crate::testers::TestersFile::new("alpha")).unwrap();
+        write(&root, "testers.json", testers);
+        write(&root, "reg.json", serde_json::json!({ "kind": "link", "source": "github:t/reg", "testers": true }));
+        // An ordinary link inside: tester-only all the same, being reached
+        // through one, and covered by the outer registry's password since
+        // the inner one has none of its own.
+        write(&reg, "s.json", link("github:t/repo", &[]));
+        write(&repo, "s.json", mod_doc("s", "g"));
+
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        assert!(resolver.offers_testers());
+        assert!(resolver.list_mods().unwrap().is_empty());
+        assert!(resolver.resolve_project("s").is_err());
+
+        resolver.unlock_testers(&["wrong".to_string()]);
+        assert!(resolver.list_mods().unwrap().is_empty());
+        assert!(resolver.resolve_project("s").is_err());
+
+        resolver.unlock_testers(&["alpha".to_string()]);
+        let mods = resolver.list_mods().unwrap();
+        assert_eq!(mods.len(), 1);
+        assert!(mods[0].testers);
+        assert_eq!(mods[0].access, TesterAccess::Unlocked);
+        let s = resolver.resolve_project("s").unwrap();
+        assert!(s.testers);
+        assert_eq!(s.access, TesterAccess::Unlocked);
+        assert!(resolver.unlocks("alpha").unwrap().registry_wide);
+        assert!(!resolver.unlocks("wrong").unwrap().any());
+    }
+
+    #[test]
+    fn a_linked_registrys_own_tester_listings_and_password_count() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        let reg = net.dir("reg");
+        let repo = net.dir("repo");
+        write(&root, "reg.json", serde_json::json!({ "kind": "link", "source": "github:t/reg" }));
+        let testers = serde_json::to_value(crate::testers::TestersFile::new("inner")).unwrap();
+        write(&reg, "testers.json", testers);
+        write(&reg, "s.json", serde_json::json!({ "kind": "link", "source": "github:t/repo", "testers": true }));
+        write(&repo, "s.json", mod_doc("s", "g"));
+
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        assert!(resolver.offers_testers(), "a tester-only link in a linked registry");
+        assert!(resolver.unlocks("inner").unwrap().registry_wide, "the linked registry's password");
+        resolver.unlock_testers(&["inner".to_string()]);
+        let s = resolver.resolve_project("s").unwrap();
+        assert!(s.testers);
+        assert_eq!(s.access, TesterAccess::Unlocked);
+    }
+
+    #[test]
+    fn a_linked_registrys_password_covers_the_package_files_it_holds() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        let reg = net.dir("reg");
+        let repo = net.dir("repo");
+        write(&root, "reg.json", serde_json::json!({ "kind": "link", "source": "github:t/reg" }));
+        let testers = serde_json::to_value(crate::testers::TestersFile::new("inner")).unwrap();
+        write(&reg, "testers.json", testers);
+        write(&reg, "held.json", mod_doc("held", "g"));
+        write(&reg, "linked.json", serde_json::json!({ "kind": "link", "source": "github:t/repo" }));
+        write(&repo, "linked.json", mod_doc("linked", "g"));
+        // A plain mod repo's testers file is not a registry's: the mod is
+        // covered by the registry that links to it.
+        write(&repo, "testers.json", serde_json::to_value(crate::testers::TestersFile::new("repo")).unwrap());
+
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        // The registry's own file and the mod behind its link agree.
+        assert_eq!(resolver.resolve_project("held").unwrap().access, TesterAccess::Locked);
+        assert_eq!(resolver.resolve_project("linked").unwrap().access, TesterAccess::Locked);
+        assert!(resolver.unlocks("inner").unwrap().registry_wide);
+        resolver.unlock_testers(&["repo".to_string()]);
+        assert_eq!(resolver.resolve_project("linked").unwrap().access, TesterAccess::Locked);
+        resolver.unlock_testers(&["inner".to_string()]);
+        for id in ["held", "linked"] {
+            assert_eq!(resolver.resolve_project(id).unwrap().access, TesterAccess::Unlocked, "{id}");
+        }
+        for m in resolver.list_mods().unwrap() {
+            assert_eq!(m.access, TesterAccess::Unlocked, "{}", m.manifest.id);
+        }
+    }
+
+    #[test]
+    fn a_link_back_to_a_configured_registry_reuses_its_copy() {
+        let mut net = Net::new();
+        let inner = net.dir("inner");
+        let outer = net.dir("outer");
+        write(&inner, "m.json", serde_json::json!({ "kind": "link", "source": "github:t/outer", "packages": ["m"] }));
+        write(&outer, "m.json", mod_doc("m", "g"));
+        write(&outer, "other.json", mod_doc("other", "g"));
+        let sources = vec!["github:t/inner".to_string(), "github:t/outer".to_string()];
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        assert_eq!(ids(resolver.list_mods().unwrap()), vec!["m", "other"]);
+        drop(resolver);
+        assert_eq!(net.fetcher.fetched.iter().filter(|s| *s == "github:t/outer").count(), 1);
+    }
+
+    #[test]
+    fn link_cycles_and_failed_fetches_are_passed_over() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        let a = net.dir("a");
+        let b = net.dir("b");
+        let repo = net.dir("repo");
+        write(&root, "a.json", serde_json::json!({ "kind": "link", "source": "github:t/a" }));
+        // a and b link to each other, and a to itself.
+        write(&a, "self.json", serde_json::json!({ "kind": "link", "source": "github:t/a" }));
+        write(&a, "b.json", serde_json::json!({ "kind": "link", "source": "github:t/b" }));
+        // A link that fails to fetch comes first, and hides nothing.
+        write(&b, "0-gone.json", serde_json::json!({ "kind": "link", "source": "github:t/gone" }));
+        write(&b, "a.json", serde_json::json!({ "kind": "link", "source": "github:t/a" }));
+        write(&b, "m.json", serde_json::json!({ "kind": "link", "source": "github:t/repo" }));
+        write(&repo, "m.json", mod_doc("m", "g"));
+
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        assert_eq!(ids(resolver.list_mods().unwrap()), vec!["m"]);
+        let m = resolver.resolve_project("m").unwrap();
+        assert_eq!(m.scope.via.iter().map(|s| s.source.clone().unwrap()).collect::<Vec<_>>(), ["github:t/b", "github:t/a"]);
+        assert!(resolver.resolve_project("missing").is_err());
+        drop(resolver);
+        // Each source was fetched once, however many links lead to it.
+        for source in ["github:t/a", "github:t/b", "github:t/repo", "github:t/gone"] {
+            assert_eq!(net.fetcher.fetched.iter().filter(|s| *s == source).count(), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn links_are_followed_to_a_bounded_depth() {
+        let mut net = Net::new();
+        let root = net.dir("root");
+        // root -> r1 -> r2 -> ... -> r10, a mod at each level.
+        let mut prev = root;
+        for level in 1..=10 {
+            let dir = net.dir(&format!("r{level}"));
+            write(&prev, "next.json", serde_json::json!({ "kind": "link", "source": format!("github:t/r{level}") }));
+            write(&dir, "m.json", mod_doc(&format!("m{level}"), "g"));
+            prev = dir;
+        }
+        let sources = net.root();
+        let mut resolver = Resolver::from_sources(&sources, &mut net.fetcher).unwrap();
+        assert!(resolver.resolve_project(&format!("m{MAX_LINK_DEPTH}")).is_ok());
+        assert!(resolver.resolve_project(&format!("m{}", MAX_LINK_DEPTH + 1)).is_err());
+        assert_eq!(resolver.list_mods().unwrap().len(), MAX_LINK_DEPTH);
     }
 }

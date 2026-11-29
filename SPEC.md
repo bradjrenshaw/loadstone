@@ -95,6 +95,27 @@ MAY carry a `packages` allowlist of ids to constrain what may be resolved
 through it, which also gives reviewers an explicit record of what a listing
 adds.
 
+**Links nest.** A linked registry's own links are followed too, so a registry
+can carry one link to another registry made only of links, and every mod those
+links reach is reachable through the first. A community registry can hold a
+single link to an author's own registry, whose `loadstone-packages/` holds one
+link per mod repo, each with a `packages` allowlist naming the mod and its
+game; each of those mods is then listed in the community registry.
+
+- An allowlist applies to everything beneath its link. An id resolves through a
+  chain of links only when every allowlist on the way names it; an open link
+  passes on whatever the links before it allow.
+- Inside a registry reached through an allowlisted link, a link is followed
+  when it can provide an allowed id: an open one, or one whose own allowlist
+  names one. It then passes on only the ids both allowlists name.
+- When two ways reach the same id, the first wins: a registry's package files
+  before its links, links naming the id before open ones, and each link
+  followed all the way down before the next.
+- Clients MUST NOT follow a link back to a source already on the way, and MAY
+  stop at a fixed depth; Loadstone follows links eight deep. A linked source
+  that can't be fetched is passed over, and the rest of the chain still
+  resolves.
+
 ### 2.1 Scope: innermost outward
 
 Package references — `"game": "<id>"`, dependency ids — resolve through the
@@ -106,6 +127,9 @@ Package references — `"game": "<id>"`, dependency ids — resolve through the
    client followed), then *its* parent, and so on outward to the registry the
    user configured.
 3. Nothing else. First match wins.
+
+For a mod reached through a registry of links (§2), that is the mod repo, then
+the registry of links, then the registry that links to it.
 
 The consequences are the point:
 
@@ -160,10 +184,11 @@ is trusted to the author's GitHub account, the same trust users place in the
 author today.
 
 **Indexing.** A registry SHOULD run a scheduled job that walks its
-`loadstone-packages/` directory, follows links one level, and aggregates
-package metadata and latest release info into an `index.json` at the repo
-root, so clients can browse and search with one fetch (and CI catches id
-collisions, §2). Install-time resolution still follows the live chain.
+`loadstone-packages/` directory, follows links (into linked registries too,
+§2), and aggregates package metadata and latest release info into an
+`index.json` at the repo root, so clients can browse and search with one fetch
+(and CI catches id collisions, §2). Install-time resolution still follows the
+live chain.
 
 
 ### 2.3 Tester access
@@ -206,18 +231,22 @@ so the mod's author sets it and it applies wherever the mod is listed:
   registry's testers;
 - otherwise the password of the registry that lists it (the registry holding
   its package file, or the link that leads to it), when that registry has a
-  testers file. Another registry's testers file, and a password that registry
-  accepts, change nothing for it;
+  testers file. When it has none and was itself reached through links, the
+  nearest registry further out on the way that has one stands in, so a
+  registry that links to a registry of links covers what it reaches. Any other
+  registry's testers file, and a password that registry accepts, change
+  nothing for it;
 - otherwise none.
 
 That puts each mod in one of three states: **open** (no password covers it),
 **locked** (one does, and the tester has not entered it) or **unlocked**.
 
 - A link file with `"testers": true` is a **tester-only listing**: a mod reached
-  through it neither appears in the mod list nor resolves by id unless the mod
-  is unlocked. Clients mark such mods as tester previews. A client follows
-  such a link only when the user has saved some tester password, and then
-  reads the mod's package file to see whether one of them unlocks it.
+  through it, directly or through the links of a registry it leads to, neither
+  appears in the mod list nor resolves by id unless the mod is unlocked.
+  Clients mark such mods as tester previews. A client follows such a link only
+  when the user has saved some tester password, and then reads the mod's
+  package file to see whether one of them unlocks it.
 - **Beta versions** are the source repo's prereleases. Version pickers leave
   them out for a locked mod and show them otherwise: an open mod's prereleases
   are public, whatever passwords other mods and registries have.

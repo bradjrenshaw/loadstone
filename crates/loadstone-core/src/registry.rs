@@ -94,7 +94,108 @@ impl HttpFetcher {
                 .join("Loadstone")
                 .join("registries"),
         };
+        prune_snapshots(&cache_root.join(SNAPSHOTS));
         Ok(Self { cache_root, log })
+    }
+
+    /// Store what was just downloaded and say where to read it from: a
+    /// snapshot folder that holds exactly these files and is never rewritten,
+    /// so nothing another thread or another Loadstone fetches can change what
+    /// this lookup reads. The shared `cache` folder is refreshed too, but only
+    /// as the copy to fall back on when a later fetch fails.
+    fn keep(&self, cache: &Path, files: &[(String, Vec<u8>)]) -> Result<PathBuf> {
+        let _ = replace_cache(cache, files);
+        let key = cache.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        snapshot(&self.cache_root.join(SNAPSHOTS), &key, files)
+    }
+}
+
+/// Folder under the cache root holding the snapshots (see `HttpFetcher::keep`).
+const SNAPSHOTS: &str = ".snapshots";
+/// A snapshot nobody has asked for in this long is deleted.
+const SNAPSHOT_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// A name unique to this call, for a folder written beside its final place.
+fn scratch_name(base: &Path, tag: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = base.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{tag}-{}-{n}", std::process::id()));
+    base.with_file_name(name)
+}
+
+/// The folder `<root>/<key>@<hash of the files>`, holding exactly `files`.
+/// Its name is its content, so whoever gets this path reads these bytes
+/// whatever is fetched afterwards. Beside it, `<name>.used` records when it
+/// was last asked for (see `prune_snapshots`).
+fn snapshot(root: &Path, key: &str, files: &[(String, Vec<u8>)]) -> Result<PathBuf> {
+    let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut all = Vec::new();
+    for (name, data) in sorted {
+        all.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        all.extend_from_slice(name.as_bytes());
+        all.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        all.extend_from_slice(data);
+    }
+    let hash = crate::release::sha256_bytes(&all);
+    let dir = root.join(format!("{key}@{}", &hash[..hash.len().min(24)]));
+    std::fs::create_dir_all(root).with_context(|| format!("failed to create {}", root.display()))?;
+    // Marked as in use before it is looked at, so a prune running now spares it.
+    let _ = std::fs::write(used_marker(&dir), b"");
+    if cache_holds(&dir, files) {
+        return Ok(dir);
+    }
+    let fresh = scratch_name(&dir, "new");
+    std::fs::create_dir_all(&fresh)?;
+    for (name, data) in files {
+        std::fs::write(fresh.join(name), data)
+            .with_context(|| format!("failed to write {}", fresh.display()))?;
+    }
+    // Whole before it gets its name. Losing the rename to someone storing the
+    // same files is fine; a folder under that name holding anything else is
+    // damaged, and this lookup reads its own copy instead.
+    if std::fs::rename(&fresh, &dir).is_ok() {
+        return Ok(dir);
+    }
+    if cache_holds(&dir, files) {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return Ok(dir);
+    }
+    let _ = std::fs::write(used_marker(&fresh), b"");
+    Ok(fresh)
+}
+
+fn used_marker(snapshot: &Path) -> PathBuf {
+    let mut name = snapshot.file_name().unwrap_or_default().to_os_string();
+    name.push(".used");
+    snapshot.with_file_name(name)
+}
+
+/// Delete snapshots last asked for more than `SNAPSHOT_KEPT` ago. A long
+/// running manager may still be reading one it fetched days back, hence the
+/// generous age.
+fn prune_snapshots(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let old = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > SNAPSHOT_KEPT)
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let marker = used_marker(&path);
+        if if marker.exists() { old(&marker) } else { old(&path) } {
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_file(&marker);
+        }
     }
 }
 
@@ -120,14 +221,7 @@ impl RegistryFetcher for HttpFetcher {
                 if files.is_empty() {
                     bail!("{}", crate::t!("core-registry-no-packages", source = source));
                 }
-                if cache.exists() {
-                    std::fs::remove_dir_all(&cache)?;
-                }
-                std::fs::create_dir_all(&cache)?;
-                for (name, data) in files {
-                    std::fs::write(cache.join(name), data)?;
-                }
-                Ok(cache)
+                self.keep(&cache, &files)
             }
             Err(e) => {
                 if cache.is_dir() {
@@ -224,15 +318,53 @@ impl RegistryFetcher for HttpFetcher {
         }
 
         let cache = self.cache_root.join(provider.cache_key(&repo));
-        if cache.exists() {
-            std::fs::remove_dir_all(&cache)?;
-        }
-        std::fs::create_dir_all(&cache)?;
-        for (name, data) in files {
-            std::fs::write(cache.join(name), data)?;
-        }
-        Ok(cache)
+        self.keep(&cache, &files)
     }
+}
+
+/// Make the shared cache folder hold exactly `files`: the copy read when a
+/// later fetch fails (offline). The page, the release list and the update
+/// check each resolve on their own thread, and a second Loadstone may be
+/// running, so it is never left half written: a cache that already holds
+/// these files is left alone, and otherwise the new copy is written beside it
+/// and renamed into place.
+fn replace_cache(cache: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
+    if cache_holds(cache, files) {
+        return Ok(());
+    }
+    let (fresh, old) = (scratch_name(cache, "new"), scratch_name(cache, "old"));
+    std::fs::create_dir_all(&fresh)?;
+    for (name, data) in files {
+        std::fs::write(fresh.join(name), data)?;
+    }
+    // A folder cannot be renamed over one that has files in it, so the old
+    // copy steps aside first. Another writer may win either rename; then its
+    // copy stands, fetched at the same moment as this one.
+    let had_old = std::fs::rename(cache, &old).is_ok();
+    let placed = std::fs::rename(&fresh, cache);
+    if had_old {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    if placed.is_err() {
+        let _ = std::fs::remove_dir_all(&fresh);
+        if !cache.is_dir() {
+            placed.with_context(|| format!("failed to write {}", cache.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `cache` holds exactly `files`: the same names, the same bytes.
+fn cache_holds(cache: &Path, files: &[(String, Vec<u8>)]) -> bool {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return false;
+    };
+    if entries.count() != files.len() {
+        return false;
+    }
+    files
+        .iter()
+        .all(|(name, data)| std::fs::read(cache.join(name)).is_ok_and(|have| have == *data))
 }
 
 /// Download a repo archive and pull out `<top>/loadstone-packages/*.json`.
@@ -1256,5 +1388,123 @@ mod tests {
         assert!(resolver.resolve_project(&format!("m{MAX_LINK_DEPTH}")).is_ok());
         assert!(resolver.resolve_project(&format!("m{}", MAX_LINK_DEPTH + 1)).is_err());
         assert_eq!(resolver.list_mods().unwrap().len(), MAX_LINK_DEPTH);
+    }
+
+    fn files(pairs: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+        pairs.iter().map(|(n, d)| (n.to_string(), d.as_bytes().to_vec())).collect()
+    }
+
+    #[test]
+    fn replace_cache_swaps_in_new_files_and_drops_old_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("owner__repo");
+        replace_cache(&cache, &files(&[("a.json", "1"), ("b.json", "2")])).unwrap();
+        replace_cache(&cache, &files(&[("a.json", "3")])).unwrap();
+        assert_eq!(std::fs::read_to_string(cache.join("a.json")).unwrap(), "3");
+        assert!(!cache.join("b.json").exists());
+        // Nothing left beside it.
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replace_cache_never_takes_an_unchanged_cache_away_from_a_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("owner__repo");
+        let same = files(&[("a.json", "1"), ("b.json", "2")]);
+        replace_cache(&cache, &same).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (cache, stop) = (cache.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(std::fs::read_dir(&cache).expect("the cache is there").count(), 2);
+                    assert_eq!(std::fs::read_to_string(cache.join("b.json")).expect("whole file"), "2");
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for _ in 0..500 {
+            replace_cache(&cache, &same).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.join().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_snapshot_is_named_by_its_files_and_outlives_a_newer_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(SNAPSHOTS);
+        let before = files(&[("a.json", "1"), ("b.json", "2")]);
+        let first = snapshot(&root, "owner__repo", &before).unwrap();
+        // The same files, in any order, are the same snapshot.
+        let again = snapshot(&root, "owner__repo", &files(&[("b.json", "2"), ("a.json", "1")])).unwrap();
+        assert_eq!(first, again);
+        // The registry changes: a new snapshot, and the first still reads as it did.
+        let second = snapshot(&root, "owner__repo", &files(&[("a.json", "3")])).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(first.join("a.json")).unwrap(), "1");
+        assert_eq!(std::fs::read_dir(&first).unwrap().count(), 2);
+        assert_eq!(std::fs::read_to_string(second.join("a.json")).unwrap(), "3");
+        assert_eq!(std::fs::read_dir(&second).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_damaged_snapshot_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(SNAPSHOTS);
+        let want = files(&[("a.json", "1")]);
+        let dir = snapshot(&root, "owner__repo", &want).unwrap();
+        std::fs::write(dir.join("a.json"), "tampered").unwrap();
+        let read_from = snapshot(&root, "owner__repo", &want).unwrap();
+        assert_ne!(read_from, dir);
+        assert_eq!(std::fs::read_to_string(read_from.join("a.json")).unwrap(), "1");
+    }
+
+    #[test]
+    fn many_fetches_at_once_all_read_what_they_fetched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(SNAPSHOTS);
+        let cache = tmp.path().join("owner__repo");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let (root, cache) = (root.clone(), cache.clone());
+                std::thread::spawn(move || {
+                    for round in 0..100 {
+                        // Two versions of the registry, changing under everyone.
+                        let body = if (t + round) % 2 == 0 { "old" } else { "new" };
+                        let fetched = files(&[("a.json", body), ("b.json", body)]);
+                        let _ = replace_cache(&cache, &fetched);
+                        let dir = snapshot(&root, "owner__repo", &fetched).unwrap();
+                        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+                        assert_eq!(std::fs::read_to_string(dir.join("a.json")).unwrap(), body);
+                        assert_eq!(std::fs::read_to_string(dir.join("b.json")).unwrap(), body);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn only_snapshots_unused_for_a_long_time_are_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(SNAPSHOTS);
+        let kept = snapshot(&root, "owner__repo", &files(&[("a.json", "1")])).unwrap();
+        let stale = snapshot(&root, "owner__repo", &files(&[("a.json", "2")])).unwrap();
+        let long_ago = std::time::SystemTime::now() - SNAPSHOT_KEPT - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(used_marker(&stale))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        prune_snapshots(&root);
+        assert!(kept.is_dir());
+        assert!(!stale.exists());
+        assert!(!used_marker(&stale).exists());
     }
 }

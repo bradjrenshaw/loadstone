@@ -14,6 +14,10 @@
 #         dmg-name: BlindfoldInstaller.dmg
 #         loadstone-ref: v0.2.0                # which Loadstone to build
 #
+# With the MACOS_* secrets below, passed by the caller under `secrets:`, the
+# macOS build is signed with a Developer ID and notarized by Apple, so it
+# opens without a Gatekeeper block.
+#
 # The builds are uploaded as workflow artifacts named `installer-windows`
 # (the .exe) and `installer-macos` (the .dmg); download them in a later job.
 # `loadstone-ref` decides the Loadstone version, which is what running
@@ -59,6 +63,26 @@ on:
         description: Loadstone branch, tag, or commit to build
         type: string
         default: master
+    # Developer ID signing and notarization of the macOS build. All optional:
+    # without them the app is ad-hoc signed and Gatekeeper asks on first open.
+    # A caller in another repository sets these in its own repository secrets
+    # and passes each one under `secrets:`.
+    secrets:
+      MACOS_CERTIFICATE_P12:
+        description: Developer ID Application certificate and private key, a .p12 file, base64
+        required: false
+      MACOS_CERTIFICATE_PASSWORD:
+        description: Password of that .p12
+        required: false
+      MACOS_NOTARY_KEY:
+        description: App Store Connect API key, the text of AuthKey_<id>.p8
+        required: false
+      MACOS_NOTARY_KEY_ID:
+        description: Key ID of that API key
+        required: false
+      MACOS_NOTARY_ISSUER:
+        description: Issuer ID of the App Store Connect team
+        required: false
 
 jobs:
   windows:
@@ -117,6 +141,44 @@ jobs:
           workspaces: loadstone
           key: macos-universal
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Signing identity
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          if [ -z "$CERTIFICATE_P12" ]; then
+            echo "No signing certificate in this repository's secrets: the build is ad-hoc signed."
+            exit 0
+          fi
+          # The certificate goes into a keychain of its own, which codesign
+          # may use without asking.
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/certificate.p12"
+          identity="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)".*/\1/p' | head -1)"
+          [ -n "$identity" ] || { echo "MACOS_CERTIFICATE_P12 holds no Developer ID Application identity." >&2; exit 1; }
+          echo "Signing as $identity"
+          echo "LOADSTONE_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          if [ -n "$NOTARY_KEY" ]; then
+            echo "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+            {
+              echo "LOADSTONE_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+              echo "LOADSTONE_NOTARY_KEY_ID=$NOTARY_KEY_ID"
+              echo "LOADSTONE_NOTARY_ISSUER=$NOTARY_ISSUER"
+            } >> "$GITHUB_ENV"
+          else
+            echo "No notary key in this repository's secrets: signed, not notarized."
+          fi
       - name: Build
         env:
           LOADSTONE_WX_PREFIX: ${{ runner.temp }}/wx-static-universal

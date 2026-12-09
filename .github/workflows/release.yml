@@ -43,6 +43,7 @@ jobs:
   build:
     needs: version
     uses: ./.github/workflows/build-installer.yml
+    secrets: inherit
     with:
       loadstone-ref: ${{ github.sha }}
 

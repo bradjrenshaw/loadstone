@@ -1,6 +1,6 @@
 # Loadstone Mod Manager — Package & Manifest Specification
 
-**Draft 1** — `manifestVersion: 2` (version 1 files remain valid; version 2 adds translated text, §18)
+**Draft 1** — `manifestVersion: 3` (version 1 and 2 files remain valid; version 2 adds translated text, §18; version 3 the `ask` step and the `var` condition, §9)
 
 This document specifies the package format for Loadstone Mod Manager, a unified,
 cross-platform mod manager for game accessibility mods. The `loadstone-packages/`
@@ -384,7 +384,7 @@ Top-level fields:
 
 | Field             | Req | Description                                              |
 |-------------------|-----|----------------------------------------------------------|
-| `manifestVersion` | yes | Spec version: `1`, or `2` when the file uses translated text (§18) |
+| `manifestVersion` | yes | Spec version: `1`; `2` when the file uses translated text (§18); `3` when it uses the `ask` step or a `var` condition (§9) |
 | `kind`            | no  | Defaults to `"mod"`                                      |
 | `id`              | yes | Registry-unique slug                                     |
 | `name`            | yes | Display name                                             |
@@ -573,6 +573,7 @@ A **condition object** holds when every key in it holds:
 | `fileContains` | `{ "file": <path/glob>, "text": <string> }`: some matching file contains the text, compared byte for byte (so a marker string in an XML or JSON file) |
 | `jsonHas` | `{ "file": <path>, "path": <edit-json path> }`: the JSON file has a value at the path (§9.4 syntax, selectors allowed); false for a missing or unparsable file |
 | `option` | `{ "<option id>": <value or list> }`: each named install option (§11.1) has the value, or one of the listed values |
+| `var` | `{ "<variable id>": <value or list> }`: each named step variable has the value, or one of the listed values. A variable is what an earlier `ask` (§9.13) or `pick-directory` step of the same step list bound; one that no step bound (its step was skipped) holds for no value. Needs `manifestVersion` 3 |
 | `not` | the nested condition object does not hold |
 
 Conditions are evaluated when the step is reached, so a launch list can
@@ -818,6 +819,47 @@ NUL bytes) is refused rather than corrupted.
 - `file` may be a glob, as in `edit-json`; `createIfMissing` creates a single
   named file. A file that already holds the values is not rewritten.
 - Like `edit-json`, edits are not undone on uninstall; use `uninstall` steps.
+
+### 9.13 `ask`
+
+Asks the user a question and binds the answer to a step variable, which the
+steps after it test with a `var` condition (and may print as `${var.<id>}`).
+It is how a step list does something only if the user wants it. Needs
+`manifestVersion` 3.
+
+Without `choices` it is a yes/no question, answering `yes` or `no`:
+
+```json
+{ "step": "ask", "id": "copyLaunchOptions",
+  "when": { "platform": "macos", "not": { "steamLaunchOptions": "steam_lovely_macos.sh" } },
+  "prompt": "Steam needs a launch option to load the mod. Copy it to the clipboard now?" },
+{ "step": "notice", "when": { "var": { "copyLaunchOptions": "yes" } },
+  "message": "Paste the line into Balatro's Launch Options in Steam.",
+  "clipboard": "\"${gameDir}/steam_lovely_macos.sh\" %command%" }
+```
+
+With `choices` it offers them, like an install option (§11.1), and answers the
+chosen `value`; `default` preselects one, the first otherwise:
+
+```json
+{ "step": "ask", "id": "reader", "prompt": "Which screen reader do you use?", "default": "nvda",
+  "choices": [ { "value": "nvda", "label": "NVDA" }, { "value": "jaws", "label": "JAWS" } ] }
+```
+
+- `prompt` and choice labels may be translated (§18); path tokens in the
+  prompt are substituted.
+- The variable lasts for the rest of that step list's run. Nothing is
+  remembered: the question is asked each time the list runs. A choice that
+  decides what gets installed and should be remembered is an install option.
+- A skipped `ask` (its `when` did not hold) binds nothing, so `var` conditions
+  on it fail for every value, and `{ "not": { "var": { "<id>": ["yes", "no"] } } }`
+  holds exactly when the question was not asked.
+- Cancelling a `choices` question stops the step list, like cancelling an
+  install option. A yes/no question has no cancel: closing it answers `no`.
+- A frontend that cannot ask (the CLI with `--yes`) answers `yes`, or the
+  default choice.
+- An id may be bound once per step list, and `var` values are checked against
+  the answers the question can give.
 ---
 
 ## 10. Uninstall, updates, and migration
@@ -1281,6 +1323,8 @@ Refusing must not strand the user:
 - **1** — the original format.
 - **2** — adds translated text (§18). Nothing else differs, so a file that
   translates nothing keeps version 1 and stays readable by older clients.
+- **3** — adds the `ask` step (§9.13) and the `var` condition (§9). A file
+  that uses neither keeps its lower version.
 
 ---
 

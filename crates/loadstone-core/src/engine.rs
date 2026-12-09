@@ -448,6 +448,7 @@ pub fn context_from_state(state: &InstalledState) -> InstallContext {
         user_data: state.user_data.clone(),
         game_paths: state.game_paths.clone(),
         vars: Default::default(),
+        answers: Default::default(),
         steam_app_id: state.steam_app_id.clone(),
         options: state.options.clone(),
     }
@@ -803,6 +804,23 @@ fn run_steps_inner(
                         bail!("{}", check.message);
                     }
                 }
+            }
+            Step::Ask { id, prompt, choices, default, .. } => {
+                let question = ctx.substitute(prompt.get())?;
+                let answer = if choices.is_empty() {
+                    if ui.confirm(&question) { "yes" } else { "no" }.to_string()
+                } else {
+                    let labels: Vec<String> = choices.iter().map(|c| c.label.get().to_string()).collect();
+                    let preselected = default
+                        .as_deref()
+                        .and_then(|d| choices.iter().position(|c| c.value == d))
+                        .unwrap_or(0);
+                    let picked = ui
+                        .choose(id, &question, &labels, preselected)
+                        .with_context(|| t!("engine-option-cancelled"))?;
+                    choices.get(picked).with_context(|| t!("engine-option-cancelled"))?.value.clone()
+                };
+                ctx.answers.insert(id.clone(), answer);
             }
             Step::Notice { message, clipboard, .. } => {
                 // Informational only: a follow-up the user has to do by hand

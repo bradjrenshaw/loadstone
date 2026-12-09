@@ -20,6 +20,8 @@ pub struct InstallContext {
     pub game_paths: BTreeMap<String, PathBuf>,
     /// Values bound by pick-directory steps (`${var.<id>}`).
     pub vars: BTreeMap<String, PathBuf>,
+    /// Answers bound by `ask` steps (`${var.<id>}` too, and `var` conditions).
+    pub answers: BTreeMap<String, String>,
     /// The game's Steam app id (game package `detect.steam.appId`), for
     /// `${steam.appId}` in launch steps.
     pub steam_app_id: Option<String>,
@@ -150,6 +152,7 @@ impl InstallContext {
             user_data: PathBuf::new(),
             game_paths: BTreeMap::new(),
             vars: BTreeMap::new(),
+            answers: BTreeMap::new(),
             steam_app_id: None,
             options: BTreeMap::new(),
         };
@@ -255,6 +258,9 @@ impl InstallContext {
             };
         }
         if let Some(var) = name.strip_prefix("var.") {
+            if let Some(answer) = self.answers.get(var) {
+                return Ok(answer.clone());
+            }
             return match self.vars.get(var) {
                 Some(p) => Ok(s(p)),
                 None => bail!("\"{raw}\": ${{var.{var}}} is not bound"),
@@ -339,6 +345,17 @@ impl InstallContext {
             match self.options.get(id) {
                 Some(value) if hits(wanted, value) => {}
                 _ => return Ok(false),
+            }
+        }
+        for (id, wanted) in &cond.var {
+            let value = match (self.answers.get(id), self.vars.get(id)) {
+                (Some(answer), _) => answer.clone(),
+                (None, Some(path)) => path.to_string_lossy().into_owned(),
+                // Never asked (the step was skipped): holds for no value.
+                (None, None) => return Ok(false),
+            };
+            if !hits(wanted, &value) {
+                return Ok(false);
             }
         }
         if let Some(inner) = &cond.not {
@@ -486,7 +503,11 @@ pub fn resolve_steps(ctx: &InstallContext, steps: &[crate::types::Step]) -> Resu
                 }
             }
             Step::OpenUrl { url, .. } => *url = ctx.substitute(url)?,
-            Step::ExtractArchive { .. } | Step::PickDirectory { .. } | Step::Expect { .. } => {}
+            // An ask's prompt is substituted when it is asked.
+            Step::ExtractArchive { .. }
+            | Step::PickDirectory { .. }
+            | Step::Expect { .. }
+            | Step::Ask { .. } => {}
         }
         out.push(s);
     }

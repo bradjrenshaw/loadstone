@@ -334,7 +334,7 @@ fn check_var_id(id: &str, location: &str, diags: &mut Vec<Diagnostic>) {
 struct TokenScope<'a> {
     /// Names allowed after `game.`; None means "unknown, skip that check".
     game_paths: Option<&'a BTreeSet<String>>,
-    /// Ids bound by earlier pick-directory steps.
+    /// Ids bound by earlier pick-directory and ask steps.
     vars: &'a BTreeSet<String>,
     /// Whether `${game.*}` / `${var.*}` are allowed at all.
     allow_namespaced: bool,
@@ -580,6 +580,37 @@ fn validate_project(doc: &Value, ctx: &ValidationContext, diags: &mut Vec<Diagno
     }
     check_option_refs(&conds, &manifest.options, diags);
 
+    // The ask step and the var condition are version 3: an older client
+    // would stop at the step it does not know, or take a var condition for
+    // one that always holds.
+    let version = doc.get("manifestVersion").and_then(Value::as_u64).unwrap_or(0);
+    if version < 3 {
+        let lists: [(&str, &[Step]); 4] = [
+            ("install", &manifest.install),
+            ("sourceInstall", &manifest.source_install),
+            ("uninstall", &manifest.uninstall),
+            ("launch", &manifest.launch),
+        ];
+        let ask = lists
+            .iter()
+            .flat_map(|(name, steps)| steps.iter().enumerate().map(move |(i, s)| (format!("{name}/{i}"), s)))
+            .chain(manifest.actions.iter().enumerate().flat_map(|(a, action)| {
+                action.steps.iter().enumerate().map(move |(i, s)| (format!("actions/{a}/steps/{i}"), s))
+            }))
+            .find(|(_, s)| matches!(s, Step::Ask { .. }))
+            .map(|(loc, _)| format!("the ask step at {loc}"));
+        let var = conds
+            .iter()
+            .find(|(_, c)| !c.var.is_empty())
+            .map(|(loc, _)| format!("the var condition at {loc}"));
+        if let Some(what) = ask.or(var) {
+            diags.push(Diagnostic::error(
+                "manifestVersion",
+                format!("{what} needs \"manifestVersion\": 3"),
+            ));
+        }
+    }
+
     // Actions.
     let mut action_ids = BTreeSet::new();
     for (i, action) in manifest.actions.iter().enumerate() {
@@ -630,18 +661,22 @@ fn validate_steps(
     game_paths: Option<&BTreeSet<String>>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    // pick-directory bindings become visible to later steps only.
+    // pick-directory and ask bindings become visible to later steps only.
     let mut vars: BTreeSet<String> = BTreeSet::new();
+    // What each ask can answer, for the `var` conditions that test it.
+    let mut answers: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (i, step) in steps.iter().enumerate() {
         let loc = format!("{location}/{i}");
         let scope = TokenScope { game_paths, vars: &vars, allow_namespaced: true };
 
         if let Some(cond) = &step.common().when {
-            validate_condition(cond, &format!("{loc}/when"), game_paths, diags);
+            validate_condition_in(cond, &format!("{loc}/when"), &scope, diags);
+            check_var_values(cond, &format!("{loc}/when"), &answers, diags);
         }
         if let Some(req) = &step.common().requires {
             validate_condition_in(&req.condition, &format!("{loc}/requires"), &scope, diags);
+            check_var_values(&req.condition, &format!("{loc}/requires"), &answers, diags);
             if req.retryable && req.on_missing.is_none() {
                 diags.push(Diagnostic::warning(
                     format!("{loc}/requires"),
@@ -809,6 +844,62 @@ fn validate_steps(
                 }
                 vars.insert(id.clone());
             }
+            Step::Ask { id, prompt, choices, default, .. } => {
+                check_var_id(id, &format!("{loc}/id"), diags);
+                if vars.contains(id) {
+                    diags.push(Diagnostic::error(
+                        format!("{loc}/id"),
+                        format!("\"{id}\" is already bound by an earlier step"),
+                    ));
+                }
+                if prompt.is_blank() {
+                    diags.push(Diagnostic::error(format!("{loc}/prompt"), "must not be empty"));
+                } else {
+                    for text in prompt.texts() {
+                        check_path(text, &format!("{loc}/prompt"), &scope, diags);
+                    }
+                }
+                let mut values: Vec<String> = Vec::new();
+                for (c, choice) in choices.iter().enumerate() {
+                    let cloc = format!("{loc}/choices/{c}");
+                    if choice.value.trim().is_empty() {
+                        diags.push(Diagnostic::error(format!("{cloc}/value"), "must not be empty"));
+                    } else if values.contains(&choice.value) {
+                        diags.push(Diagnostic::error(
+                            format!("{cloc}/value"),
+                            format!("duplicate choice \"{}\"", choice.value),
+                        ));
+                    }
+                    if choice.label.is_blank() {
+                        diags.push(Diagnostic::error(format!("{cloc}/label"), "must not be empty"));
+                    }
+                    values.push(choice.value.clone());
+                }
+                if choices.len() == 1 {
+                    diags.push(Diagnostic::warning(
+                        format!("{loc}/choices"),
+                        "a question with one choice asks nothing; give two or more, or none for yes/no",
+                    ));
+                }
+                if choices.is_empty() {
+                    values = vec!["yes".to_string(), "no".to_string()];
+                    if default.is_some() {
+                        diags.push(Diagnostic::error(
+                            format!("{loc}/default"),
+                            "a yes/no question has no default; it applies to \"choices\"",
+                        ));
+                    }
+                } else if let Some(d) = default {
+                    if !values.contains(d) {
+                        diags.push(Diagnostic::error(
+                            format!("{loc}/default"),
+                            format!("\"{d}\" is not one of the choices"),
+                        ));
+                    }
+                }
+                vars.insert(id.clone());
+                answers.insert(id.clone(), values);
+            }
             Step::Expect { checks, .. } => {
                 if checks.is_empty() {
                     diags.push(Diagnostic::error(format!("{loc}/checks"), "must not be empty"));
@@ -816,6 +907,7 @@ fn validate_steps(
                 for (c, check) in checks.iter().enumerate() {
                     let cloc = format!("{loc}/checks/{c}");
                     validate_condition_in(&check.condition, &cloc, &scope, diags);
+                    check_var_values(&check.condition, &cloc, &answers, diags);
                     if check.message.is_blank() {
                         diags.push(Diagnostic::error(
                             format!("{cloc}/message"),
@@ -855,6 +947,7 @@ fn validate_condition_in(
         && cond.file_contains.is_none()
         && cond.json_has.is_none()
         && cond.option.is_empty()
+        && cond.var.is_empty()
         && cond.not.is_none()
     {
         diags.push(Diagnostic::warning(location, "empty condition always matches"));
@@ -928,8 +1021,45 @@ fn validate_condition_in(
             ));
         }
     }
+    for (id, values) in &cond.var {
+        if !scope.vars.contains(id) {
+            diags.push(Diagnostic::error(
+                format!("{location}/var/{id}"),
+                format!("\"{id}\" is not bound here: \"var\" tests a variable an earlier ask or pick-directory step of the same step list bound"),
+            ));
+        }
+        if values.iter().next().is_none() {
+            diags.push(Diagnostic::error(
+                format!("{location}/var/{id}"),
+                "needs a value or a list of values",
+            ));
+        }
+    }
     if let Some(inner) = &cond.not {
         validate_condition_in(inner, &format!("{location}/not"), scope, diags);
+    }
+}
+
+/// A `var` condition on an ask's answer must name an answer it can give.
+fn check_var_values(
+    cond: &Condition,
+    location: &str,
+    answers: &BTreeMap<String, Vec<String>>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for (id, wanted) in &cond.var {
+        let Some(possible) = answers.get(id) else { continue };
+        for value in wanted.iter() {
+            if !possible.iter().any(|p| p == value) {
+                diags.push(Diagnostic::error(
+                    format!("{location}/var/{id}"),
+                    format!("\"{value}\" is not an answer of \"{id}\" (it answers {})", possible.join(", ")),
+                ));
+            }
+        }
+    }
+    if let Some(inner) = &cond.not {
+        check_var_values(inner, &format!("{location}/not"), answers, diags);
     }
 }
 

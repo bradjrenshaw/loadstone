@@ -1,4 +1,4 @@
-﻿//! Serde types for the package formats defined in SPEC.md (manifestVersion 2).
+﻿//! Serde types for the package formats defined in SPEC.md (manifestVersion 3).
 
 use std::collections::BTreeMap;
 
@@ -8,8 +8,9 @@ use serde_json::Value;
 pub use crate::i18n::LocalizedText;
 
 /// The newest manifest version this build understands. Version 2 added
-/// translated text (SPEC 18); everything else reads the same in both.
-pub const MANIFEST_VERSION: u32 = 2;
+/// translated text (SPEC 18); version 3 the `ask` step and the `var`
+/// condition (SPEC 9). Everything else reads the same in all three.
+pub const MANIFEST_VERSION: u32 = 3;
 
 /// Refuse a package file written for a newer Loadstone (SPEC 17), before
 /// parsing it: its fields may not mean what this build thinks.
@@ -364,6 +365,20 @@ pub enum Step {
         #[serde(flatten)]
         common: StepCommon,
     },
+    /// Ask the user a question and bind the answer to `${var.<id>}` for the
+    /// steps after it (`var` conditions test it). Without `choices` it is a
+    /// yes/no question answering "yes" or "no".
+    Ask {
+        id: String,
+        prompt: LocalizedText,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        choices: Vec<OptionChoice>,
+        /// The preselected choice's value; the first choice when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<String>,
+        #[serde(flatten)]
+        common: StepCommon,
+    },
     Notice {
         message: LocalizedText,
         /// Text the frontend puts on the clipboard (e.g. a launch option
@@ -413,6 +428,7 @@ impl Step {
             Step::DeleteFiles { .. } => "delete-files",
             Step::PickDirectory { .. } => "pick-directory",
             Step::Expect { .. } => "expect",
+            Step::Ask { .. } => "ask",
             Step::Notice { .. } => "notice",
             Step::MergeUniversalBinary { .. } => "merge-universal-binary",
             Step::Run { .. } => "run",
@@ -430,6 +446,7 @@ impl Step {
             | Step::DeleteFiles { common, .. }
             | Step::PickDirectory { common, .. }
             | Step::Expect { common, .. }
+            | Step::Ask { common, .. }
             | Step::Notice { common, .. }
             | Step::MergeUniversalBinary { common, .. }
             | Step::Run { common, .. }
@@ -476,6 +493,11 @@ pub struct Condition {
     /// value, or one of the listed values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub option: BTreeMap<String, StringOrList>,
+    /// Holds when every named step variable (an `ask` answer, or a
+    /// pick-directory path) has the given value, or one of the listed
+    /// values. A variable no step has bound holds for nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub var: BTreeMap<String, StringOrList>,
     /// Holds when the nested condition does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not: Option<Box<Condition>>,

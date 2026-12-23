@@ -12,59 +12,21 @@ use std::path::Path;
 use anyhow::{bail, Context as _, Result};
 use serde_json::Value;
 
+use crate::textfile::{newline_of, write_atomic, TextFile};
 use crate::types::{IniOp, IniOpKind};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Encoding {
-    Utf8,
-    /// Not valid UTF-8: read byte-per-char so it round-trips unchanged.
-    Latin1,
-    /// UTF-16 with a byte-order mark, as Windows programs often write.
-    Utf16Le,
-    Utf16Be,
-}
-
 struct Document {
-    bom: bool,
-    encoding: Encoding,
+    /// The file's encoding and byte-order mark (its text is in `lines`).
+    file: TextFile,
     newline: &'static str,
     trailing_newline: bool,
     lines: Vec<String>,
 }
 
 impl Document {
-    fn parse(bytes: &[u8], file: &Path) -> Result<Document> {
-        let utf16 = |body: &[u8], from: fn([u8; 2]) -> u16| -> Result<String> {
-            let (pairs, odd) = body.as_chunks::<2>();
-            if !odd.is_empty() {
-                bail!("{} starts with a UTF-16 byte-order mark but has an odd length", file.display());
-            }
-            let units: Vec<u16> = pairs.iter().map(|&pair| from(pair)).collect();
-            String::from_utf16(&units).with_context(|| format!("{} is not valid UTF-16", file.display()))
-        };
-        let (bom, text, encoding) = if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-            (true, utf16(body, u16::from_le_bytes)?, Encoding::Utf16Le)
-        } else if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-            (true, utf16(body, u16::from_be_bytes)?, Encoding::Utf16Be)
-        } else {
-            let (bom, body) = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                Some(rest) => (true, rest),
-                None => (false, bytes),
-            };
-            // Text files hold no NUL bytes; these are almost surely UTF-16
-            // without a byte-order mark, which can't be edited safely.
-            if body.contains(&0) {
-                bail!(
-                    "{} looks like UTF-16 text without a byte-order mark; refusing to edit it",
-                    file.display()
-                );
-            }
-            match std::str::from_utf8(body) {
-                Ok(t) => (bom, t.to_string(), Encoding::Utf8),
-                Err(_) => (bom, body.iter().map(|&b| b as char).collect(), Encoding::Latin1),
-            }
-        };
-        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    fn parse(mut file: TextFile) -> Document {
+        let text = std::mem::take(&mut file.text);
+        let newline = newline_of(&text);
         let trailing_newline = text.is_empty() || text.ends_with('\n');
         let mut lines: Vec<String> = text
             .split('\n')
@@ -73,40 +35,16 @@ impl Document {
         if trailing_newline {
             lines.pop(); // the empty remainder after the final newline
         }
-        Ok(Document { bom, encoding, newline, trailing_newline, lines })
+        Document { file, newline, trailing_newline, lines }
     }
 
-    fn render(&self) -> Result<Vec<u8>> {
+    fn render(&mut self) -> Result<Vec<u8>> {
         let mut text = self.lines.join(self.newline);
         if self.trailing_newline && !self.lines.is_empty() {
             text.push_str(self.newline);
         }
-        let mut out = Vec::with_capacity(text.len() + 3);
-        match self.encoding {
-            Encoding::Utf8 | Encoding::Latin1 if self.bom => out.extend_from_slice(&[0xEF, 0xBB, 0xBF]),
-            _ => {}
-        }
-        match self.encoding {
-            Encoding::Utf8 => out.extend_from_slice(text.as_bytes()),
-            Encoding::Utf16Le => {
-                out.extend_from_slice(&[0xFF, 0xFE]);
-                out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-            }
-            Encoding::Utf16Be => {
-                out.extend_from_slice(&[0xFE, 0xFF]);
-                out.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
-            }
-            Encoding::Latin1 => {
-                for c in text.chars() {
-                    let code = c as u32;
-                    if code > 0xFF {
-                        bail!("cannot write \"{c}\" into a file that is not UTF-8");
-                    }
-                    out.push(code as u8);
-                }
-            }
-        }
-        Ok(out)
+        self.file.text = text;
+        self.file.encode()
     }
 
     /// For every line: the section it sits in (None before the first
@@ -210,12 +148,9 @@ pub fn value_text(value: &Value) -> Result<String> {
 /// correct file keeps its timestamp), atomically.
 pub fn apply_ops(file: &Path, create_if_missing: bool, ops: &[IniOp]) -> Result<bool> {
     let mut doc = if file.exists() {
-        Document::parse(
-            &std::fs::read(file).with_context(|| format!("failed to read {}", file.display()))?,
-            file,
-        )?
+        Document::parse(TextFile::read(file)?)
     } else if create_if_missing {
-        Document::parse(b"", file)?
+        Document::parse(TextFile::empty())
     } else {
         bail!("{} does not exist", file.display());
     };
@@ -258,18 +193,8 @@ pub fn apply_ops(file: &Path, create_if_missing: bool, ops: &[IniOp]) -> Result<
         return Ok(false);
     }
     let bytes = doc.render()?;
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let tmp = file.with_extension("loadstone-tmp");
-    let result = std::fs::write(&tmp, &bytes)
-        .with_context(|| format!("failed to write {}", tmp.display()))
-        .and_then(|()| std::fs::rename(&tmp, file).with_context(|| format!("failed to replace {}", file.display())));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp); // no half-written temp file left behind
-    }
-    result.map(|()| true)
+    write_atomic(file, &bytes)?;
+    Ok(true)
 }
 
 #[cfg(test)]

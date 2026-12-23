@@ -25,6 +25,9 @@ fluent-bundle = "0.16"
 fluent-langneg = { version = "0.13", features = ["cldr"] }
 unic-langid = { version = "0.9", features = ["likelysubtags"] }
 sys-locale = "0.3"
+# edit-xml: a strict, read-only parser that reports byte ranges, so an edit
+# rewrites only those bytes. Never fetches external entities.
+roxmltree = "0.21"
 
 [dev-dependencies]
 fluent-syntax = "0.12"

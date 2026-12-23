@@ -770,6 +770,19 @@ fn run_steps_inner(
                     }
                 }
             }
+            Step::EditXml { file, ops, .. } => {
+                let matches = ctx.glob_matches(file)?;
+                if matches.is_empty() {
+                    bail!("edit-xml: no file matches {file}");
+                }
+                for path in matches {
+                    ctx.check_write_allowed(&path)?;
+                    journal.before_write(&path)?;
+                    if crate::xmledit::apply_ops(&path, ops)? {
+                        ui.log(&t!("engine-file-updated", path = path.display().to_string()));
+                    }
+                }
+            }
             Step::DeleteFiles { paths, .. } => {
                 let mut files = Vec::new();
                 let mut dirs = Vec::new();

@@ -347,11 +347,13 @@ fn paths_removed_by_cleanup_legacy_come_back() {
 fn edits_copies_folders_and_settings_are_undone_when_saving_the_record_fails() {
     let fx = unrecorded_copy();
     // A JSON file with a byte-order mark, which edit-json writes back
-    // without one, and an INI file.
+    // without one, an INI file, and an XML file.
     let json = fx.user_data.join("modlist.json");
     write(&json, b"\xef\xbb\xbf{\"enabled\": [\"OtherMod\"], \"x\": 1}");
     let ini = fx.game_dir.join("config.ini");
     write(&ini, b"; settings\r\n[Mods]\r\nEnabled = 0\r\n");
+    let xml = fx.game_dir.join("META-INF/AIR/application.xml");
+    write(&xml, b"<application>\r\n\t<content>game.swf</content>\r\n</application>\r\n");
     write(&fx.game_dir.join("Docs/readme.txt"), b"game readme");
     let manifest = blindfold(
         serde_json::json!([
@@ -361,6 +363,8 @@ fn edits_copies_folders_and_settings_are_undone_when_saving_the_record_fails() {
               "ops": [ { "op": "set", "path": "a", "value": 1 } ] },
             { "step": "edit-ini", "file": "${gameDir}/config.ini",
               "ops": [ { "op": "set", "section": "Mods", "key": "Enabled", "value": 1 } ] },
+            { "step": "edit-xml", "file": "${gameDir}/META-INF/AIR/application.xml",
+              "ops": [ { "op": "set", "path": "application/content", "value": "mod/boot.swf" } ] },
             { "step": "ensure-dirs", "paths": ["${game.mods}/Blindfold/Cache/Deep"] },
             { "step": "copy-files", "from": "${game.mods}/Blindfold/main.lua", "to": "${gameDir}/Docs/readme.txt" }
         ]),

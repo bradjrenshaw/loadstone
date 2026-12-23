@@ -1,6 +1,6 @@
 # Loadstone Mod Manager — Package & Manifest Specification
 
-**Draft 1** — `manifestVersion: 3` (version 1 and 2 files remain valid; version 2 adds translated text, §18; version 3 the `ask` step and the `var` condition, §9)
+**Draft 1** — `manifestVersion: 4` (version 1 to 3 files remain valid; version 2 adds translated text, §18; version 3 the `ask` step and the `var` condition, §9; version 4 the `edit-xml` step, §9.14)
 
 This document specifies the package format for Loadstone Mod Manager, a unified,
 cross-platform mod manager for game accessibility mods. The `loadstone-packages/`
@@ -384,7 +384,7 @@ Top-level fields:
 
 | Field             | Req | Description                                              |
 |-------------------|-----|----------------------------------------------------------|
-| `manifestVersion` | yes | Spec version: `1`; `2` when the file uses translated text (§18); `3` when it uses the `ask` step or a `var` condition (§9) |
+| `manifestVersion` | yes | Spec version: `1`; `2` when the file uses translated text (§18); `3` when it uses the `ask` step or a `var` condition (§9); `4` when it uses the `edit-xml` step (§9.14) |
 | `kind`            | no  | Defaults to `"mod"`                                      |
 | `id`              | yes | Registry-unique slug                                     |
 | `name`            | yes | Display name                                             |
@@ -860,6 +860,58 @@ chosen `value`; `default` preselects one, the first otherwise:
   default choice.
 - An id may be bound once per step list, and `var` values are checked against
   the answers the question can give.
+
+### 9.14 `edit-xml`
+
+Sets, adds, or removes elements and attributes in an XML file. The file is
+parsed only to find what an op addresses, and only those bytes are rewritten:
+the declaration, comments, attribute order and quoting, indentation, line
+endings, and entity spellings elsewhere stay as they were. Encodings and
+byte-order marks are handled as in `edit-ini`. Needs `manifestVersion` 4.
+
+```json
+{ "step": "edit-xml",
+  "file": "${gameDir}/The Banner Saga*.app/Contents/Resources/META-INF/AIR/application.xml",
+  "ops": [ { "op": "set", "path": "application/initialWindow/content", "value": "bsa/boot.swf" } ] }
+```
+
+```json
+{ "step": "edit-xml", "file": "${game.config}/ModsConfig.xml",
+  "ops": [ { "op": "append-unique", "path": "ModsConfigData/activeMods/li", "value": "author.mymod" } ] }
+```
+
+- `path` names elements from the root element, separated by `/`. Names
+  compare by local name: leave out namespace prefixes, and `xmlns`
+  declarations don't matter. A path reaches every element along it, and the
+  op applies to each.
+- A segment may carry selectors, as in `edit-json`: `[@attr=value]` holds when
+  the attribute has the value, `[.=value]` when the element's own text,
+  trimmed, is the value; several must all hold. Values are compared after
+  entities are decoded and may not contain `]`.
+- Ops:
+  - `set` (needs `value`: a string, number, or boolean) sets the text of every
+    matching element, or with `attribute`, that attribute, adding it when
+    missing. An element holding child elements, comments, or processing
+    instructions is refused rather than emptied. A path that matches nothing
+    fails the step, unless the op is `"optional": true`.
+  - `append-unique` (needs `value`) adds `<name>value</name>`, `name` being
+    the path's last segment, to every element the rest of the path matches,
+    unless it already holds one with that text. It goes after the last such
+    sibling (or the last child element), on its own line with that sibling's
+    indentation when the sibling has its own line. A missing parent fails the
+    step, unless the op is `optional`.
+  - `remove` removes every matching element, with its line when it stands
+    alone on one, or with `attribute`, that attribute. Matching nothing is not
+    an error.
+- No op creates intermediate elements: a file without them isn't the one the
+  package expects, and the step stops there.
+- Values are escaped as they are written. A file that isn't well-formed XML is
+  refused. External entities and DTDs are never fetched.
+- `file` may be a glob, as in `edit-json`; a file that already holds the values
+  is not rewritten.
+- Like `edit-json`, edits are not undone on uninstall: list an edited game file
+  in `preserve` (§10.1), or reverse a list edit with an `uninstall` step
+  (`remove` undoes `append-unique`).
 ---
 
 ## 10. Uninstall, updates, and migration
@@ -980,6 +1032,9 @@ such files in **`preserve`**, and the engine keeps their originals:
   uninstall (the game holds the file open), the operation stops with an error
   and the record keeps the rest, so retrying finishes the job.
 - Preserved paths are not part of the package's tracked files.
+- `preserve` also suits a game file that an edit step changes rather than
+  replaces, such as a launcher descriptor that `edit-xml` points at the mod:
+  uninstall then puts the original back.
 ---
 
 ## 11. Settings
@@ -1325,6 +1380,8 @@ Refusing must not strand the user:
   translates nothing keeps version 1 and stays readable by older clients.
 - **3** — adds the `ask` step (§9.13) and the `var` condition (§9). A file
   that uses neither keeps its lower version.
+- **4** — adds the `edit-xml` step (§9.14). A file that doesn't use it keeps
+  its lower version.
 
 ---
 

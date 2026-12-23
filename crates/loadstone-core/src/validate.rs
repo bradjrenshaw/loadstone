@@ -580,35 +580,49 @@ fn validate_project(doc: &Value, ctx: &ValidationContext, diags: &mut Vec<Diagno
     }
     check_option_refs(&conds, &manifest.options, diags);
 
-    // The ask step and the var condition are version 3: an older client
-    // would stop at the step it does not know, or take a var condition for
-    // one that always holds.
+    // Newer step kinds and conditions need the version that added them: an
+    // older client would stop at a step it does not know, or take a var
+    // condition for one that always holds. Version 3 added the ask step and
+    // the var condition, version 4 the edit-xml step.
     let version = doc.get("manifestVersion").and_then(Value::as_u64).unwrap_or(0);
-    if version < 3 {
-        let lists: [(&str, &[Step]); 4] = [
-            ("install", &manifest.install),
-            ("sourceInstall", &manifest.source_install),
-            ("uninstall", &manifest.uninstall),
-            ("launch", &manifest.launch),
-        ];
-        let ask = lists
+    let lists: [(&str, &[Step]); 4] = [
+        ("install", &manifest.install),
+        ("sourceInstall", &manifest.source_install),
+        ("uninstall", &manifest.uninstall),
+        ("launch", &manifest.launch),
+    ];
+    let first_step = |want: fn(&Step) -> bool| {
+        lists
             .iter()
             .flat_map(|(name, steps)| steps.iter().enumerate().map(move |(i, s)| (format!("{name}/{i}"), s)))
             .chain(manifest.actions.iter().enumerate().flat_map(|(a, action)| {
                 action.steps.iter().enumerate().map(move |(i, s)| (format!("actions/{a}/steps/{i}"), s))
             }))
-            .find(|(_, s)| matches!(s, Step::Ask { .. }))
-            .map(|(loc, _)| format!("the ask step at {loc}"));
-        let var = conds
-            .iter()
-            .find(|(_, c)| !c.var.is_empty())
-            .map(|(loc, _)| format!("the var condition at {loc}"));
-        if let Some(what) = ask.or(var) {
-            diags.push(Diagnostic::error(
-                "manifestVersion",
-                format!("{what} needs \"manifestVersion\": 3"),
-            ));
-        }
+            .find(|(_, s)| want(s))
+            .map(|(loc, _)| loc)
+    };
+    let needs_4 = first_step(|s| matches!(s, Step::EditXml { .. }))
+        .map(|loc| format!("the edit-xml step at {loc}"));
+    let needs_3 = || {
+        first_step(|s| matches!(s, Step::Ask { .. }))
+            .map(|loc| format!("the ask step at {loc}"))
+            .or_else(|| {
+                conds
+                    .iter()
+                    .find(|(_, c)| !c.var.is_empty())
+                    .map(|(loc, _)| format!("the var condition at {loc}"))
+            })
+    };
+    let needed = match needs_4 {
+        Some(what) if version < 4 => Some((what, 4)),
+        _ if version < 3 => needs_3().map(|what| (what, 3)),
+        _ => None,
+    };
+    if let Some((what, v)) = needed {
+        diags.push(Diagnostic::error(
+            "manifestVersion",
+            format!("{what} needs \"manifestVersion\": {v}"),
+        ));
     }
 
     // Actions.
@@ -837,6 +851,15 @@ fn validate_steps(
                     }
                 }
             }
+            Step::EditXml { file, ops, .. } => {
+                check_path(file, &format!("{loc}/file"), &scope, diags);
+                if ops.is_empty() {
+                    diags.push(Diagnostic::error(format!("{loc}/ops"), "must not be empty"));
+                }
+                for (o, op) in ops.iter().enumerate() {
+                    validate_xml_op(op, &format!("{loc}/ops/{o}"), diags);
+                }
+            }
             Step::PickDirectory { id, prompt, .. } => {
                 check_var_id(id, &format!("{loc}/id"), diags);
                 if prompt.is_blank() {
@@ -1037,6 +1060,76 @@ fn validate_condition_in(
     }
     if let Some(inner) = &cond.not {
         validate_condition_in(inner, &format!("{location}/not"), scope, diags);
+    }
+}
+
+/// One edit-xml op (SPEC 9.14).
+fn validate_xml_op(op: &crate::types::XmlOp, oloc: &str, diags: &mut Vec<Diagnostic>) {
+    use crate::types::XmlOpKind;
+    let segments = match crate::xmledit::parse_path(&op.path) {
+        Ok(segments) => Some(segments),
+        Err(e) => {
+            diags.push(Diagnostic::error(format!("{oloc}/path"), e));
+            None
+        }
+    };
+    let name = match op.op {
+        XmlOpKind::Set => "set",
+        XmlOpKind::AppendUnique => "append-unique",
+        XmlOpKind::Remove => "remove",
+    };
+    if let Some(attribute) = &op.attribute {
+        if op.op == XmlOpKind::AppendUnique {
+            diags.push(Diagnostic::error(
+                format!("{oloc}/attribute"),
+                "append-unique adds an element; set an attribute with \"set\"",
+            ));
+        } else if attribute == "xmlns" || attribute.starts_with("xmlns:") {
+            diags.push(Diagnostic::error(format!("{oloc}/attribute"), "namespace declarations can't be edited"));
+        } else if attribute.contains(':') || !crate::xmledit::is_local_name(attribute) {
+            diags.push(Diagnostic::error(
+                format!("{oloc}/attribute"),
+                "must be an attribute name without a namespace prefix",
+            ));
+        }
+    }
+    match (op.op, &op.value) {
+        (XmlOpKind::Remove, Some(_)) => {
+            diags.push(Diagnostic::warning(format!("{oloc}/value"), "remove takes no value; it is ignored"))
+        }
+        (XmlOpKind::Remove, None) => {}
+        (_, None) => diags.push(Diagnostic::error(oloc, format!("op \"{name}\" requires a \"value\""))),
+        (_, Some(v)) => {
+            if let Err(e) = crate::xmledit::value_text(v) {
+                diags.push(Diagnostic::error(format!("{oloc}/value"), format!("{e:#}")));
+            }
+        }
+    }
+    if op.optional && op.op == XmlOpKind::Remove {
+        diags.push(Diagnostic::warning(
+            format!("{oloc}/optional"),
+            "remove never fails on a missing element, so optional changes nothing",
+        ));
+    }
+    let Some(segments) = segments else { return };
+    match op.op {
+        XmlOpKind::AppendUnique => {
+            if segments.len() < 2 {
+                diags.push(Diagnostic::error(
+                    format!("{oloc}/path"),
+                    "append-unique needs the parent's path and the new element's name, as in root/list/item",
+                ));
+            } else if segments.last().is_some_and(|s| !s.selectors.is_empty()) {
+                diags.push(Diagnostic::error(
+                    format!("{oloc}/path"),
+                    "the element append-unique adds can't have selectors; its text is the \"value\"",
+                ));
+            }
+        }
+        XmlOpKind::Remove if op.attribute.is_none() && segments.len() < 2 => {
+            diags.push(Diagnostic::error(format!("{oloc}/path"), "the root element can't be removed"));
+        }
+        _ => {}
     }
 }
 

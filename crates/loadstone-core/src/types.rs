@@ -1,4 +1,4 @@
-﻿//! Serde types for the package formats defined in SPEC.md (manifestVersion 3).
+﻿//! Serde types for the package formats defined in SPEC.md (manifestVersion 4).
 
 use std::collections::BTreeMap;
 
@@ -9,8 +9,9 @@ pub use crate::i18n::LocalizedText;
 
 /// The newest manifest version this build understands. Version 2 added
 /// translated text (SPEC 18); version 3 the `ask` step and the `var`
-/// condition (SPEC 9). Everything else reads the same in all three.
-pub const MANIFEST_VERSION: u32 = 3;
+/// condition (SPEC 9); version 4 the `edit-xml` step (SPEC 9.14).
+/// Everything else reads the same in all four.
+pub const MANIFEST_VERSION: u32 = 4;
 
 /// Refuse a package file written for a newer Loadstone (SPEC 17), before
 /// parsing it: its fields may not mean what this build thinks.
@@ -347,6 +348,14 @@ pub enum Step {
         #[serde(flatten)]
         common: StepCommon,
     },
+    /// Set, add, or remove elements and attributes in an XML file
+    /// (SPEC 9.14).
+    EditXml {
+        file: String,
+        ops: Vec<XmlOp>,
+        #[serde(flatten)]
+        common: StepCommon,
+    },
     DeleteFiles {
         paths: Vec<String>,
         #[serde(flatten)]
@@ -425,6 +434,7 @@ impl Step {
             Step::EnsureDirs { .. } => "ensure-dirs",
             Step::EditJson { .. } => "edit-json",
             Step::EditIni { .. } => "edit-ini",
+            Step::EditXml { .. } => "edit-xml",
             Step::DeleteFiles { .. } => "delete-files",
             Step::PickDirectory { .. } => "pick-directory",
             Step::Expect { .. } => "expect",
@@ -443,6 +453,7 @@ impl Step {
             | Step::EnsureDirs { common, .. }
             | Step::EditJson { common, .. }
             | Step::EditIni { common, .. }
+            | Step::EditXml { common, .. }
             | Step::DeleteFiles { common, .. }
             | Step::PickDirectory { common, .. }
             | Step::Expect { common, .. }
@@ -637,6 +648,31 @@ pub struct IniOp {
 pub enum IniOpKind {
     Set,
     RemoveKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XmlOp {
+    pub op: XmlOpKind,
+    /// Element names from the root, separated by `/`, each optionally
+    /// narrowed by `[@attr=value]` or `[.=text]` selectors (SPEC 9.14).
+    pub path: String,
+    /// The attribute `set` or `remove` addresses instead of the element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    /// When the path matches no element (for `append-unique`, no parent),
+    /// skip the op instead of failing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum XmlOpKind {
+    Set,
+    AppendUnique,
+    Remove,
 }
 
 /// An install option (SPEC 11.1): a choice made when installing that
